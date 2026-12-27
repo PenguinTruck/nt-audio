@@ -1,0 +1,4 @@
+nt-audio-host
+*.o
+__pycache__/
+*.pyc
