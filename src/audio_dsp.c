@@ -167,6 +167,7 @@ void nt_resampler_pull(
 
     /* Smooth fill tracking + gentle PI clock-drift compensation (max +/-0.4% pitch shift: inaudible!) */
     rs->smooth_fill = 0.92 * rs->smooth_fill + 0.08 * (double)avail;
+    __atomic_store_n(&rs->telemetry_fill, (uint32_t)(rs->smooth_fill + 0.5), __ATOMIC_RELAXED);
     double err = (rs->smooth_fill - (double)target_fill_frames) / (double)target_fill_frames;
     rs->err_integral += err * 0.0005;
     if (rs->err_integral > 0.004)  rs->err_integral = 0.004;

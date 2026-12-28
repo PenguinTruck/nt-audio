@@ -21,8 +21,9 @@ typedef struct {
     int      has_samples;    /* 1 once prev/cur are initialized */
     uint32_t last_gen;       /* Detects producer format/stream resets */
     double   err_integral;   /* PI controller integral term */
-    double   smooth_fill;    /* Low-pass filtered ring fill (frames) */
+    double   smooth_fill;    /* Low-pass filtered pre-pull ring fill (frames) */
     double   last_ratio;     /* Telemetry: current resampling step ratio */
+    volatile uint32_t telemetry_fill; /* Atomic snapshot of smooth_fill for telemetry */
 } NtAudioResampler;
 
 void     nt_ring_reset(NtAudioRingCtrl *ctrl);

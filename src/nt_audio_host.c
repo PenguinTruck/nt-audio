@@ -123,7 +123,9 @@ void nt_audio_update_telemetry(NtAudioHostCtx *ctx, uint32_t host_rate, uint32_t
     __atomic_store_n(&shm->host_sample_rate, host_rate, __ATOMIC_RELAXED);
     __atomic_store_n(&shm->host_period_frames, host_period_frames, __ATOMIC_RELAXED);
 
-    uint32_t pfill = nt_ring_avail_read(&shm->play);
+    uint32_t pfill_raw = nt_ring_avail_read(&shm->play);
+    uint32_t pfill_smooth = __atomic_load_n(&ctx->play_rs.telemetry_fill, __ATOMIC_RELAXED);
+    uint32_t pfill = (pfill_smooth > 0) ? pfill_smooth : pfill_raw;
     uint32_t cfill = nt_ring_avail_read(&shm->cap);
     __atomic_store_n(&shm->play_fill_frames, pfill, __ATOMIC_RELAXED);
     __atomic_store_n(&shm->cap_fill_frames, cfill, __ATOMIC_RELAXED);
@@ -132,10 +134,14 @@ void nt_audio_update_telemetry(NtAudioHostCtx *ctx, uint32_t host_rate, uint32_t
     uint32_t wper  = __atomic_load_n(&shm->play.period_frames, __ATOMIC_ACQUIRE);
     uint32_t play_us = 0;
     if (wrate >= 8000 && host_rate >= 8000) {
+        /* Note: pre-pull ring fill (pfill_smooth) ALREADY includes the host_period_frames
+         * accumulated while waiting for the next Linux audio callback (= post_pull_headroom + host_period).
+         * Adding host_period_ms on top would double-count the Linux period! */
         double win_ms  = 1000.0 * (double)wper  / (double)wrate;
-        double ring_ms = 1000.0 * (double)pfill / (double)wrate;
         double host_ms = 1000.0 * (double)host_period_frames / (double)host_rate;
-        play_us = (uint32_t)((win_ms + ring_ms + host_ms) * 1000.0);
+        double ring_ms = 1000.0 * (double)pfill / (double)wrate;
+        double linux_side_ms = (ring_ms > host_ms) ? ring_ms : host_ms;
+        play_us = (uint32_t)((win_ms + linux_side_ms) * 1000.0);
     }
     __atomic_store_n(&shm->est_play_latency_us, play_us, __ATOMIC_RELAXED);
 
