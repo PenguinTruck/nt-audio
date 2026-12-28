@@ -1,11 +1,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -37,6 +40,81 @@ int nt_audio_should_capture_shm(const NtAudioHostCtx *ctx) {
     if (mode == NT_AUDIO_MIC_SHM_VCABLE) return 1;
     /* NT_AUDIO_MIC_AUTO: only pump IVSHMEM mic if Windows detected a Virtual Audio Cable */
     return __atomic_load_n(&ctx->shm->win_vcable_found, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+int nt_audio_promote_rt_thread(NtAudioHostCtx *ctx, int requested_prio) {
+    if (!ctx || !ctx->shm) return -1;
+    if (requested_prio <= 0) {
+        __atomic_store_n(&ctx->shm->host_rt_prio, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    int pmin = sched_get_priority_min(SCHED_FIFO);
+    int pmax = sched_get_priority_max(SCHED_FIFO);
+    int prio = requested_prio;
+    if (pmin > 0 && prio < pmin) prio = pmin;
+    if (pmax > 0 && prio > pmax) prio = pmax;
+
+    /* Clamp to RLIMIT_RTPRIO if non-zero (still try requested prio when rlim_cur == 0
+     * because CAP_SYS_NICE on the binary allows SCHED_FIFO regardless of RLIMIT_RTPRIO). */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_RTPRIO, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
+        if ((rlim_t)prio > rl.rlim_cur) prio = (int)rl.rlim_cur;
+    }
+
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = prio;
+    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (rc == 0) {
+        /* Lock memory pages into RAM so audio callbacks never stall on page faults */
+        if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+            fprintf(stderr, "[nt-audio] mlockall warning (non-fatal): %s\n", strerror(errno));
+        }
+        int actual_pol = 0;
+        struct sched_param actual_sp;
+        memset(&actual_sp, 0, sizeof(actual_sp));
+        if (pthread_getschedparam(pthread_self(), &actual_pol, &actual_sp) == 0 &&
+            (actual_pol == SCHED_FIFO || actual_pol == SCHED_RR) && actual_sp.sched_priority > 0) {
+            prio = actual_sp.sched_priority;
+        }
+        __atomic_store_n(&ctx->shm->host_rt_prio, (uint32_t)prio, __ATOMIC_RELEASE);
+        fprintf(stderr, "[nt-audio] Real-time scheduling active: SCHED_FIFO prio=%d\n", prio);
+        return prio;
+    }
+
+    __atomic_store_n(&ctx->shm->host_rt_prio, 0u, __ATOMIC_RELEASE);
+    fprintf(stderr,
+            "[nt-audio] RT scheduling (SCHED_FIFO prio=%d) not authorized: %s "
+            "(run audio/install-rt.sh or click '授權 RT 即時排程' in UI)\n",
+            prio, strerror(rc));
+    return -1;
+}
+
+static int print_check_rt_json(int requested_prio) {
+    struct rlimit rl_rt = {0, 0};
+    struct rlimit rl_ml = {0, 0};
+    getrlimit(RLIMIT_RTPRIO, &rl_rt);
+    getrlimit(RLIMIT_MEMLOCK, &rl_ml);
+
+    int prio = (requested_prio > 0) ? requested_prio : 50;
+    if (rl_rt.rlim_cur != RLIM_INFINITY && rl_rt.rlim_cur > 0 && (rlim_t)prio > rl_rt.rlim_cur) {
+        prio = (int)rl_rt.rlim_cur;
+    }
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = prio;
+    int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    int can_rt = (rc == 0);
+
+    long long max_rt = (rl_rt.rlim_cur == RLIM_INFINITY) ? 99LL : (long long)rl_rt.rlim_cur;
+    int ml_unlim = (rl_ml.rlim_cur == RLIM_INFINITY);
+
+    printf("{\"ok\":true,\"can_rt\":%s,\"tested_prio\":%d,\"rlimit_rtprio\":%lld,"
+           "\"memlock_unlimited\":%s,\"errno\":%d}\n",
+           can_rt ? "true" : "false", prio, max_rt,
+           ml_unlim ? "true" : "false", rc);
+    return 0;
 }
 
 void nt_audio_update_telemetry(NtAudioHostCtx *ctx, uint32_t host_rate, uint32_t host_period_frames) {
@@ -122,11 +200,14 @@ static int print_status_json(const char *shm_path) {
     printf(",\"win_mic_active\":%s,"
            "\"host_alive\":%s,\"host_pid\":%u,\"backend\":\"%s\","
            "\"host_rate\":%u,\"host_period_frames\":%u,\"host_period_ms\":%.2f,"
+           "\"rt_enabled\":%s,\"rt_prio\":%u,\"target_latency_ms\":%u,"
            "\"mic_mode\":\"%s\",\"play_fill_frames\":%u,\"cap_fill_frames\":%u,"
            "\"est_play_latency_ms\":%.2f,\"underruns\":%u,\"overruns\":%u}\n",
            a->win_mic_active ? "true" : "false",
            host_alive ? "true" : "false", a->host_pid, nt_audio_backend_name(a->host_backend),
            a->host_sample_rate, a->host_period_frames, host_per_ms,
+           (host_alive && a->host_rt_prio > 0) ? "true" : "false",
+           host_alive ? a->host_rt_prio : 0u, a->target_latency_ms,
            nt_audio_mic_mode_name(a->requested_mic_mode),
            a->play_fill_frames, a->cap_fill_frames,
            est_ms, a->play.underruns, a->play.overruns);
@@ -182,6 +263,8 @@ int main(int argc, char **argv) {
     const char *set_mic_str = NULL;
     uint32_t latency_ms = 0;
     uint32_t mic_mode = NT_AUDIO_MIC_AUTO;
+    int rt_prio = 50;
+    int check_rt = 0;
     const char *jack_out = "";
     const char *jack_in  = "";
 
@@ -191,6 +274,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) bottle_name = argv[++i];
         else if (strcmp(argv[i], "--latency-ms") == 0 && i + 1 < argc) latency_ms = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--mic") == 0 && i + 1 < argc) mic_mode = parse_mic_mode(argv[++i]);
+        else if (strcmp(argv[i], "--rt-prio") == 0 && i + 1 < argc) rt_prio = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--no-rt") == 0) rt_prio = 0;
+        else if (strcmp(argv[i], "--check-rt") == 0) check_rt = 1;
         else if (strcmp(argv[i], "--jack-out") == 0 && i + 1 < argc) jack_out = argv[++i];
         else if (strcmp(argv[i], "--jack-in") == 0 && i + 1 < argc) jack_in = argv[++i];
         else if (strcmp(argv[i], "--status") == 0 && i + 1 < argc) status_path = argv[++i];
@@ -198,13 +284,15 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [--shm PATH] [--name BOTTLE] [--backend auto|jack|pipewire|pulse|alsa]\n"
                    "          [--latency-ms MS] [--mic auto|shm-vcable|rdp-audin|off]\n"
-                   "          [--jack-out REGEX] [--jack-in REGEX]\n"
+                   "          [--rt-prio 1..95 | --no-rt] [--jack-out REGEX] [--jack-in REGEX]\n"
                    "       %s --status SHM_PATH\n"
-                   "       %s --set-mic MODE --shm SHM_PATH\n", argv[0], argv[0], argv[0]);
+                   "       %s --check-rt [--rt-prio N]\n"
+                   "       %s --set-mic MODE --shm SHM_PATH\n", argv[0], argv[0], argv[0], argv[0]);
             return 0;
         }
     }
 
+    if (check_rt) return print_check_rt_json(rt_prio);
     if (status_path) return print_status_json(status_path);
     if (set_mic_str) return set_mic_mode_only(shm_path, parse_mic_mode(set_mic_str));
 
@@ -240,8 +328,14 @@ int main(int argc, char **argv) {
     }
 
     __atomic_store_n(&ashm->host_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&ashm->host_rt_prio, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&ashm->target_latency_ms, latency_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&ashm->requested_mic_mode, mic_mode, __ATOMIC_RELEASE);
+    /* Reset session xrun counters on fresh host attach so telemetry reflects current session */
+    __atomic_store_n(&ashm->play.underruns, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ashm->play.overruns, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ashm->cap.underruns, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ashm->cap.overruns, 0u, __ATOMIC_RELAXED);
 
     NtAudioHostCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -250,6 +344,7 @@ int main(int argc, char **argv) {
     snprintf(ctx.client_name, sizeof(ctx.client_name), "NT-Seamless-%s", bottle_name);
     ctx.target_latency_ms = latency_ms;
     ctx.mic_mode = mic_mode;
+    ctx.rt_prio = rt_prio;
     snprintf(ctx.jack_out_prefix, sizeof(ctx.jack_out_prefix), "%s", jack_out);
     snprintf(ctx.jack_in_prefix, sizeof(ctx.jack_in_prefix), "%s", jack_in);
 
@@ -261,6 +356,7 @@ int main(int argc, char **argv) {
         sleep(1);
     }
 
+    __atomic_store_n(&ashm->host_rt_prio, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&ashm->host_backend, NT_AUDIO_BACKEND_NONE, __ATOMIC_RELEASE);
     __atomic_store_n(&ashm->host_pid, 0u, __ATOMIC_RELEASE);
     munmap(base, NT_SHM_TOTAL_BYTES);

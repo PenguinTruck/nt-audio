@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "audio_backend.h"
 #include <jack/jack.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +18,7 @@ typedef struct {
     uint32_t        sample_rate;
     uint32_t        buf_size;
     float           cap_tmp[4096 * 2];
+    int             rt_reported;
     volatile int    shutdown_flag;
 } JackState;
 
@@ -26,6 +29,19 @@ static int jack_process_cb(jack_nframes_t nframes, void *arg) {
     JackState *js = (JackState *)arg;
     NtAudioHostCtx *ctx = js->ctx;
     NtAudioShm *shm = ctx->shm;
+
+    if (!js->rt_reported) {
+        js->rt_reported = 1;
+        int pol = 0;
+        struct sched_param sp;
+        memset(&sp, 0, sizeof(sp));
+        if (pthread_getschedparam(pthread_self(), &pol, &sp) == 0 &&
+            (pol == SCHED_FIFO || pol == SCHED_RR) && sp.sched_priority > 0) {
+            __atomic_store_n(&shm->host_rt_prio, (uint32_t)sp.sched_priority, __ATOMIC_RELEASE);
+        } else {
+            nt_audio_promote_rt_thread(ctx, ctx->rt_prio);
+        }
+    }
 
     float *ol = (float *)jack_port_get_buffer(js->out_l, nframes);
     float *or_ = (float *)jack_port_get_buffer(js->out_r, nframes);

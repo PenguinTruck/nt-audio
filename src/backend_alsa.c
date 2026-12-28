@@ -52,6 +52,7 @@ static int alsa_run(NtAudioHostCtx *ctx) {
     if (!buf) { snd_pcm_close(pcm); return -1; }
 
     nt_resampler_init(&ctx->play_rs);
+    nt_audio_promote_rt_thread(ctx, ctx->rt_prio);
     __atomic_store_n(&ctx->shm->host_backend, NT_AUDIO_BACKEND_ALSA, __ATOMIC_RELEASE);
     printf("[nt-audio] ALSA backend active: rate=%uHz period=%lu buffer=%lu\n",
            rate, (unsigned long)period, (unsigned long)buffer);

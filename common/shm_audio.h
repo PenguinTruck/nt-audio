@@ -76,7 +76,7 @@ typedef struct {
     volatile uint32_t cap_fill_frames;        /* Latest observed capture ring fill (producer frames) */
     volatile uint32_t est_play_latency_us;    /* Live estimated Win->Linux latency in microseconds */
     volatile uint32_t est_cap_latency_us;     /* Live estimated Linux->Win mic latency in microseconds */
-    volatile uint32_t pad0;
+    volatile uint32_t host_rt_prio;           /* Active Linux SCHED_FIFO priority (0 = non-RT / unauthorized) */
 
     /* Ring controllers (cache-line separated) */
     NtAudioRingCtrl   play;                   /* Producer: Windows WASAPI | Consumer: Linux */

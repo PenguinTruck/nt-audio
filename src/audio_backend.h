@@ -12,6 +12,7 @@ typedef struct {
     char                   client_name[64];
     uint32_t               target_latency_ms; /* 0 = minimum automatic */
     uint32_t               mic_mode;          /* NT_AUDIO_MIC_* */
+    int                    rt_prio;           /* Requested SCHED_FIFO priority (default 50, 0 = disabled) */
     char                   jack_out_prefix[128];
     char                   jack_in_prefix[128];
     NtAudioResampler       play_rs;
@@ -35,5 +36,9 @@ void nt_audio_update_telemetry(NtAudioHostCtx *ctx, uint32_t host_rate, uint32_t
 
 /* Returns 1 if Linux should pump mic samples into IVSHMEM cap_buf right now */
 int nt_audio_should_capture_shm(const NtAudioHostCtx *ctx);
+
+/* Promote calling audio I/O thread to SCHED_FIFO + mlockall, publishing host_rt_prio in SHM.
+ * Returns active SCHED_FIFO priority (>0) on success, 0 if disabled, or -1 if unauthorized (EPERM). */
+int nt_audio_promote_rt_thread(NtAudioHostCtx *ctx, int requested_prio);
 
 #endif /* NT_AUDIO_BACKEND_H */

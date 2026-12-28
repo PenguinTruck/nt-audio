@@ -144,12 +144,18 @@ typedef struct {
     pa_stream           *rec_st;
     uint32_t             rate;
     uint32_t             period_frames;
+    int                  rt_tried;
     volatile int         dead;
 } PulseState;
 
 static void ctx_state_cb(pa_context *c, void *ud) {
     PulseState *ps = (PulseState *)ud;
     int st = ps->pa.ctx_get_state(c);
+    if (st == PA_CONTEXT_READY && !ps->rt_tried) {
+        ps->rt_tried = 1;
+        /* This callback executes on pa_threaded_mainloop's audio I/O worker thread. */
+        nt_audio_promote_rt_thread(ps->ctx, ps->ctx->rt_prio);
+    }
     if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) ps->dead = 1;
     ps->pa.ml_signal(ps->ml, 0);
 }
@@ -179,7 +185,9 @@ static void play_write_cb(pa_stream *s, size_t nbytes, void *ud) {
         uint32_t in_rate  = __atomic_load_n(&shm->play.sample_rate, __ATOMIC_ACQUIRE);
         if (p_active && in_rate >= 8000) {
             uint32_t win_per = __atomic_load_n(&shm->play.period_frames, __ATOMIC_ACQUIRE);
-            uint32_t min_fill = win_per + ps->period_frames * 2u;
+            uint32_t rt_on   = __atomic_load_n(&shm->host_rt_prio, __ATOMIC_RELAXED);
+            /* With SCHED_FIFO active, 1x period safety cushion is sufficient; non-RT uses 2x. */
+            uint32_t min_fill = win_per + (rt_on ? ps->period_frames : (ps->period_frames * 2u));
             uint32_t req_fill = (ctx->target_latency_ms > 0) ? (in_rate * ctx->target_latency_ms / 1000u) : 0u;
             uint32_t target = (req_fill > min_fill) ? req_fill : min_fill;
             nt_resampler_pull(&ctx->play_rs, &shm->play, shm->play_buf,
@@ -245,8 +253,8 @@ static int pulse_run(NtAudioHostCtx *ctx) {
     ps.rate = 48000u;
     uint32_t w_rate = __atomic_load_n(&ctx->shm->play.sample_rate, __ATOMIC_ACQUIRE);
     if (w_rate == 44100u || w_rate == 48000u || w_rate == 96000u) ps.rate = w_rate;
-    uint32_t lat_ms = ctx->target_latency_ms ? ctx->target_latency_ms : 10u;
-    if (lat_ms < 5u) lat_ms = 5u;
+    uint32_t lat_ms = ctx->target_latency_ms ? ctx->target_latency_ms : 8u;
+    if (lat_ms < 4u) lat_ms = 4u;
     ps.period_frames = (ps.rate * lat_ms) / 2000u; /* half of tlength */
     if (ps.period_frames < 128u) ps.period_frames = 128u;
 

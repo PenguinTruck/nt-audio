@@ -69,13 +69,22 @@ def test_status_and_hot_mic_switch():
             rq = subprocess.run([str(AUDIO_HOST), "--status", str(shm_p)], capture_output=True, text=True, check=True)
             dq = json.loads(rq.stdout)
             assert dq["ok"] and dq["initialized"] and dq["mic_mode"] == mode
+            assert "rt_enabled" in dq and "rt_prio" in dq and "target_latency_ms" in dq
     print("[PASS] test_status_and_hot_mic_switch")
+
+
+def test_check_rt_json():
+    r = subprocess.run([str(AUDIO_HOST), "--check-rt"], capture_output=True, text=True, check=True)
+    d = json.loads(r.stdout)
+    assert d["ok"] and isinstance(d["can_rt"], bool) and isinstance(d["rlimit_rtprio"], int)
+    print(f"[PASS] test_check_rt_json (can_rt={d['can_rt']}, rlimit_rtprio={d['rlimit_rtprio']})")
 
 
 def main() -> int:
     test_build_zero_warnings()
     test_dsp_and_abi_c_units()
     test_status_and_hot_mic_switch()
+    test_check_rt_json()
     print("\nALL AUDIO TESTS PASSED.")
     return 0
 
