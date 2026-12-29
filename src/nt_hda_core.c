@@ -453,6 +453,12 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
                         s->bdl_idx = 0;
                         s->bdl_off = 0;
                     }
+                    fprintf(stderr, "nt-hda: stream[%d] (%s) START cbl=%u lvi=%u fmt=0x%04x bdpl=0x%08x\n",
+                            idx, s->is_output ? "OUT" : "IN", s->cbl, s->lvi, s->fmt, s->bdpl);
+                } else if ((old_ctl & HDA_SD_CTL_RUN) != 0 && (s->ctl & HDA_SD_CTL_RUN) == 0) {
+                    fprintf(stderr, "nt-hda: stream[%d] (%s) STOP lpib=%u frames=%llu\n",
+                            idx, s->is_output ? "OUT" : "IN", s->lpib,
+                            (unsigned long long)s->frames_transferred);
                 }
                 break;
             }
@@ -789,7 +795,8 @@ void nt_hda_core_word_clock_tick(NtHdaCore *hda,
     /* Pump all running Output Streams */
     for (int idx = hda->num_in_streams; idx < hda->num_streams; idx++) {
         NtHdaStream *st = &hda->streams[idx];
-        if (!(st->ctl & HDA_SD_CTL_RUN) || (st->ctl & HDA_SD_CTL_SRST) || st->cbl == 0) {
+        if (!(st->ctl & HDA_SD_CTL_RUN) || (st->ctl & HDA_SD_CTL_SRST) ||
+            (hda->ssync & (1u << idx)) || st->cbl == 0) {
             continue;
         }
         uint8_t tag = (uint8_t)((st->ctl & HDA_SD_CTL_STRM_MASK) >> HDA_SD_CTL_STRM_SHIFT);
@@ -818,7 +825,8 @@ void nt_hda_core_word_clock_tick(NtHdaCore *hda,
     /* Pump running Input Stream(s) */
     for (int idx = 0; idx < hda->num_in_streams; idx++) {
         NtHdaStream *st = &hda->streams[idx];
-        if (!(st->ctl & HDA_SD_CTL_RUN) || (st->ctl & HDA_SD_CTL_SRST) || st->cbl == 0) {
+        if (!(st->ctl & HDA_SD_CTL_RUN) || (st->ctl & HDA_SD_CTL_SRST) ||
+            (hda->ssync & (1u << idx)) || st->cbl == 0) {
             continue;
         }
         uint32_t bps = 2, ch = 2, bc = HDA_FMT_BITS_16;
