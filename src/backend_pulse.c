@@ -309,7 +309,7 @@ static int pulse_run(NtAudioHostCtx *ctx) {
     ps.pa.st_set_write_cb(ps.play_st, play_write_cb, &ps);
 
     pa_buffer_attr pb_attr = {
-        .maxlength = tlen_bytes * 4u,
+        .maxlength = (uint32_t)-1,
         .tlength   = tlen_bytes,
         .prebuf    = 0u,
         .minreq    = minreq_bytes,

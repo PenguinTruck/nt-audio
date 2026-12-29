@@ -96,6 +96,8 @@ typedef struct {
     void                  (*st_set_state_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
     void                  (*st_set_write_cb)(pa_stream *, pa_stream_request_cb_t, void *);
     void                  (*st_set_read_cb)(pa_stream *, pa_stream_request_cb_t, void *);
+    void                  (*st_set_underflow_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
+    void                  (*st_set_overflow_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
     int                   (*st_get_state)(const pa_stream *);
     int                   (*st_begin_write)(pa_stream *, void **, size_t *);
     int                   (*st_write)(pa_stream *, const void *, size_t, pa_free_cb_t, int64_t, int);
@@ -132,6 +134,8 @@ static int load_pa_api(PaApi *pa) {
     LOAD(st_set_state_cb,     "pa_stream_set_state_callback");
     LOAD(st_set_write_cb,     "pa_stream_set_write_callback");
     LOAD(st_set_read_cb,      "pa_stream_set_read_callback");
+    *(void **)(&pa->st_set_underflow_cb) = dlsym(pa->dl, "pa_stream_set_underflow_callback");
+    *(void **)(&pa->st_set_overflow_cb)  = dlsym(pa->dl, "pa_stream_set_overflow_callback");
     LOAD(st_get_state,        "pa_stream_get_state");
     LOAD(st_begin_write,      "pa_stream_begin_write");
     LOAD(st_write,            "pa_stream_write");
@@ -164,6 +168,8 @@ typedef struct {
     volatile uint32_t quantum_frames;
     volatile int      rt_prio;
     int               rt_checked;
+    volatile uint64_t underruns;
+    volatile uint64_t overruns;
 
     /* PipeWire-JACK state */
     jack_client_t  *jc;
@@ -360,6 +366,18 @@ static void pa_st_cb(pa_stream *s, void *ud) {
     ac->pa.ml_signal(ac->pa_ml, 0);
 }
 
+static void pa_underflow_cb(pa_stream *s, void *ud) {
+    (void)s;
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
+    __atomic_add_fetch(&ac->underruns, 1ULL, __ATOMIC_RELAXED);
+}
+
+static void pa_overflow_cb(pa_stream *s, void *ud) {
+    (void)s;
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
+    __atomic_add_fetch(&ac->overruns, 1ULL, __ATOMIC_RELAXED);
+}
+
 static void pa_rec_cb(pa_stream *s, size_t nbytes, void *ud) {
     (void)nbytes;
     NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
@@ -404,9 +422,11 @@ static void pa_play_cb(pa_stream *s, size_t nbytes, void *ud) {
         if (chunk > (size_t)max_nf * fsz) chunk = (size_t)max_nf * fsz;
         void *p0 = NULL;
         if (ac->pa.st_begin_write(s, &p0, &chunk) != 0 || !p0 || chunk < fsz) break;
+        if (chunk > nbytes) chunk = nbytes;
         chunk -= (chunk % fsz);
         uint32_t nf = (uint32_t)(chunk / fsz);
         if (nf > max_nf) { nf = max_nf; chunk = (size_t)nf * fsz; }
+        if (nf == 0) break;
 
         /* Pull mic samples if available */
         uint32_t w = __atomic_load_n(&ac->mic_w, __ATOMIC_ACQUIRE);
@@ -483,12 +503,23 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
     pa_sample_spec ss = { .format = PA_SAMPLE_FLOAT32LE, .rate = 48000u, .channels = 2 };
     const uint32_t qframes = 128u;
     const uint32_t qbytes  = qframes * 2u * (uint32_t)sizeof(float);
-    pa_buffer_attr attr;
-    attr.maxlength = qbytes * 4u;
-    attr.tlength   = qbytes * 2u; /* ~5.33 ms PipeWire-Pulse target buffer */
-    attr.prebuf    = qbytes;
-    attr.minreq    = qbytes;
-    attr.fragsize  = qbytes;
+    /* Never set maxlength tight (e.g. 4*qbytes): pipewire-pulse negotiates tlength >= 3*qbytes
+     * at 128-frame quantum, so a 4 KB ceiling leaves only 1 quantum of headroom and triggers
+     * cascading "overrun recover" drops (skipping 4-28 KB of audio per jitter spike).
+     * Using maxlength=(uint32_t)-1 keeps latency governed by tlength while preventing drops. */
+    pa_buffer_attr play_attr;
+    play_attr.maxlength = (uint32_t)-1;
+    play_attr.tlength   = qbytes * 3u; /* ~8.0 ms PipeWire-Pulse target buffer (matches negotiated min) */
+    play_attr.prebuf    = qbytes * 2u; /* ~5.33 ms smooth start cushion */
+    play_attr.minreq    = qbytes;      /* ~2.67 ms (128-frame quantum) */
+    play_attr.fragsize  = (uint32_t)-1;
+
+    pa_buffer_attr rec_attr;
+    rec_attr.maxlength  = (uint32_t)-1;
+    rec_attr.tlength    = (uint32_t)-1;
+    rec_attr.prebuf     = (uint32_t)-1;
+    rec_attr.minreq     = (uint32_t)-1;
+    rec_attr.fragsize   = qbytes * 2u;
 
     const char *sink_arg = NULL;
     if (ac->target_sink[0] && strcmp(ac->target_sink, "auto") != 0 && strcmp(ac->target_sink, "physical") != 0) {
@@ -508,8 +539,12 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
         ac->pa_play[sl] = ac->pa.st_new(ac->pa_ctx, sname, &ss, NULL);
         if (!ac->pa_play[sl]) goto fail_unlock;
         ac->pa.st_set_state_cb(ac->pa_play[sl], pa_st_cb, ac);
-        if (sl == 0) ac->pa.st_set_write_cb(ac->pa_play[sl], pa_play_cb, ac);
-        if (ac->pa.st_connect_playback(ac->pa_play[sl], sink_arg, &attr, flags, NULL, NULL) != 0) {
+        if (sl == 0) {
+            ac->pa.st_set_write_cb(ac->pa_play[sl], pa_play_cb, ac);
+            if (ac->pa.st_set_underflow_cb) ac->pa.st_set_underflow_cb(ac->pa_play[sl], pa_underflow_cb, ac);
+            if (ac->pa.st_set_overflow_cb)  ac->pa.st_set_overflow_cb(ac->pa_play[sl], pa_overflow_cb, ac);
+        }
+        if (ac->pa.st_connect_playback(ac->pa_play[sl], sink_arg, &play_attr, flags, NULL, NULL) != 0) {
             goto fail_unlock;
         }
     }
@@ -519,7 +554,7 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
     if (ac->pa_rec) {
         ac->pa.st_set_state_cb(ac->pa_rec, pa_st_cb, ac);
         ac->pa.st_set_read_cb(ac->pa_rec, pa_rec_cb, ac);
-        if (ac->pa.st_connect_record(ac->pa_rec, NULL, &attr, flags) != 0) {
+        if (ac->pa.st_connect_record(ac->pa_rec, NULL, &rec_attr, flags) != 0) {
             ac->pa.st_unref(ac->pa_rec);
             ac->pa_rec = NULL;
         }
@@ -603,12 +638,14 @@ static void write_status_json(const NtHdaAudioClock *ac) {
     if (quantum == 0) quantum = 128u;
     double est_ms = (double)quantum * 1000.0 / (double)rate;
     if (ac->audio_alive && ac->backend_kind == HDA_BK_PULSE) {
-        est_ms *= 2.0; /* PipeWire-Pulse double-chunk tlength (~5.3 ms) */
+        est_ms *= 3.0; /* PipeWire-Pulse triple-chunk tlength (~8.0 ms) */
     }
     const char *bk = "nt-hda (Monotonic Clock)";
     if (ac->audio_alive) {
         bk = (ac->backend_kind == HDA_BK_PULSE) ? "nt-hda (PipeWire-Pulse)" : "nt-hda (PipeWire-JACK)";
     }
+    uint64_t u_cnt = __atomic_load_n(&ac->underruns, __ATOMIC_RELAXED);
+    uint64_t o_cnt = __atomic_load_n(&ac->overruns, __ATOMIC_RELAXED);
 
     fprintf(f,
             "{\"ok\":true,\"mode\":\"hda\",\"pid\":%d,\"host_alive\":true,"
@@ -618,7 +655,7 @@ static void write_status_json(const NtHdaAudioClock *ac) {
             "\"rt_enabled\":%s,\"rt_prio\":%d,\"slots\":%d,"
             "\"active_out_streams\":%d,\"active_in_streams\":%d,"
             "\"verbs\":%llu,\"irqs\":%llu,\"ticks\":%llu,"
-            "\"underruns\":0,\"overruns\":0}\n",
+            "\"underruns\":%llu,\"overruns\":%llu}\n",
             (int)getpid(),
             verbs > 0 ? "true" : "false",
             bk,
@@ -634,7 +671,9 @@ static void write_status_json(const NtHdaAudioClock *ac) {
             active_in,
             (unsigned long long)verbs,
             (unsigned long long)irqs,
-            (unsigned long long)ticks);
+            (unsigned long long)ticks,
+            (unsigned long long)u_cnt,
+            (unsigned long long)o_cnt);
     fclose(f);
     rename(tmp, ac->status_file);
 }
