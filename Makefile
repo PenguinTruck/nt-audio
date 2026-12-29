@@ -10,7 +10,7 @@ nt-audio-host: $(V1_SRCS) src/audio_backend.h src/audio_dsp.h common/shm_audio.h
 	$(CC) $(CFLAGS) -o $@ $(V1_SRCS) -ljack -lasound -ldl -lm -pthread
 
 nt-hda-host: src/nt_hda_host.c $(HDA_LIB_SRCS) $(HDA_HDRS)
-	$(CC) $(CFLAGS) -o $@ src/nt_hda_host.c $(HDA_LIB_SRCS) -ljack -lm -pthread
+	$(CC) $(CFLAGS) -o $@ src/nt_hda_host.c $(HDA_LIB_SRCS) -ljack -ldl -lm -pthread
 
 test_nt_hda: tests/test_nt_hda.c $(HDA_LIB_SRCS) $(HDA_HDRS)
 	$(CC) $(CFLAGS) -o $@ tests/test_nt_hda.c $(HDA_LIB_SRCS) -lm -pthread

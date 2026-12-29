@@ -27,6 +27,7 @@ NtHdaMpQemu *nt_hda_mpqemu_attach_qmp(NtHdaCore *hda,
 NtHdaMpQemu *nt_hda_mpqemu_attach_virsh(NtHdaCore *hda,
                                         const char *vm_name,
                                         const char *pci_bus,
+                                        const char *pci_addr,
                                         const char *dev_id);
 
 /* Serve incoming PCIe config / MMIO / SYSMEM / IRQFD messages until EOF or *quit != 0 */

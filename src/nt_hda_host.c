@@ -1,14 +1,20 @@
 /*
  * nt_hda_host.c — Word-Clocked Out-of-Process Intel HDA Audio Daemon (MIT)
  *
- * Bridges stock QEMU 8.2 `x-pci-proxy-dev` directly to PipeWire-JACK's RT
- * audio callback (serving as the hardware Word Clock with 0 software
- * resampling), with automatic CLOCK_MONOTONIC fallback during host device
- * hot-swap or headless runs so Windows `hdaudio.sys` never stalls.
+ * Bridges stock QEMU 8.2 `x-pci-proxy-dev` directly to Linux audio servers:
+ *   - `pulse`: PipeWire-Pulse / PulseAudio async callback via dlopen("libpulse.so.0")
+ *              (zero libpulse-dev build dep; appears in KDE Volume / pavucontrol,
+ *               routes cleanly into Viper4Linux and follows default sink switches).
+ *   - `jack`:  PipeWire-JACK RT callback (~2.67 ms Word Clock, 0 resampling),
+ *              connecting to the system default sink (e.g. Viper4Linux), a chosen
+ *              PipeWire sink (`--target <sink>`), or physical hardware (`--target physical`).
+ *   - `clock`: Free-running CLOCK_MONOTONIC fallback (also engaged automatically
+ *              during transient host audio restarts so Windows hdaudio.sys never stalls).
  */
 #define _GNU_SOURCE
 #include "nt_hda_core.h"
 #include "nt_hda_transport.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <jack/jack.h>
 #include <pthread.h>
@@ -29,39 +35,196 @@ static void on_sig(int sig) {
     g_quit = 1;
 }
 
+/* ---- Minimal stable libpulse.so.0 ABI (dlopen'd at runtime) ---- */
+typedef struct pa_threaded_mainloop pa_threaded_mainloop;
+typedef struct pa_mainloop_api      pa_mainloop_api;
+typedef struct pa_context           pa_context;
+typedef struct pa_stream            pa_stream;
+typedef struct pa_channel_map       pa_channel_map;
+
+enum { PA_SAMPLE_FLOAT32LE = 5 };
+enum { PA_CONTEXT_READY = 4, PA_CONTEXT_FAILED = 5, PA_CONTEXT_TERMINATED = 6 };
+enum { PA_STREAM_READY = 2, PA_STREAM_FAILED = 3, PA_STREAM_TERMINATED = 4 };
+enum {
+    PA_STREAM_INTERPOLATE_TIMING = 0x0002,
+    PA_STREAM_AUTO_TIMING_UPDATE = 0x0008,
+    PA_STREAM_ADJUST_LATENCY     = 0x2000
+};
+enum { PA_SEEK_RELATIVE = 0 };
+
 typedef struct {
-    NtHdaCore    *hda;
-    int           num_slots;
-    int           use_jack;
-    char          client_name[64];
-    char          status_file[256];
-    volatile int  jack_alive;
+    int      format;
+    uint32_t rate;
+    uint8_t  channels;
+} pa_sample_spec;
+
+typedef struct {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} pa_buffer_attr;
+
+typedef void (*pa_context_notify_cb_t)(pa_context *, void *);
+typedef void (*pa_stream_notify_cb_t)(pa_stream *, void *);
+typedef void (*pa_stream_request_cb_t)(pa_stream *, size_t, void *);
+typedef void (*pa_free_cb_t)(void *);
+
+typedef struct {
+    void *dl;
+    pa_threaded_mainloop *(*ml_new)(void);
+    void                  (*ml_free)(pa_threaded_mainloop *);
+    int                   (*ml_start)(pa_threaded_mainloop *);
+    void                  (*ml_stop)(pa_threaded_mainloop *);
+    void                  (*ml_lock)(pa_threaded_mainloop *);
+    void                  (*ml_unlock)(pa_threaded_mainloop *);
+    void                  (*ml_wait)(pa_threaded_mainloop *);
+    void                  (*ml_signal)(pa_threaded_mainloop *, int);
+    pa_mainloop_api      *(*ml_get_api)(pa_threaded_mainloop *);
+    pa_context           *(*ctx_new)(pa_mainloop_api *, const char *);
+    void                  (*ctx_unref)(pa_context *);
+    int                   (*ctx_connect)(pa_context *, const char *, int, const void *);
+    void                  (*ctx_disconnect)(pa_context *);
+    void                  (*ctx_set_state_cb)(pa_context *, pa_context_notify_cb_t, void *);
+    int                   (*ctx_get_state)(const pa_context *);
+    pa_stream            *(*st_new)(pa_context *, const char *, const pa_sample_spec *, const pa_channel_map *);
+    void                  (*st_unref)(pa_stream *);
+    int                   (*st_connect_playback)(pa_stream *, const char *, const pa_buffer_attr *, int, const void *, pa_stream *);
+    int                   (*st_connect_record)(pa_stream *, const char *, const pa_buffer_attr *, int);
+    int                   (*st_disconnect)(pa_stream *);
+    void                  (*st_set_state_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
+    void                  (*st_set_write_cb)(pa_stream *, pa_stream_request_cb_t, void *);
+    void                  (*st_set_read_cb)(pa_stream *, pa_stream_request_cb_t, void *);
+    int                   (*st_get_state)(const pa_stream *);
+    int                   (*st_begin_write)(pa_stream *, void **, size_t *);
+    int                   (*st_write)(pa_stream *, const void *, size_t, pa_free_cb_t, int64_t, int);
+    int                   (*st_peek)(pa_stream *, const void **, size_t *);
+    int                   (*st_drop)(pa_stream *);
+} PaApi;
+
+static int load_pa_api(PaApi *pa) {
+    memset(pa, 0, sizeof(*pa));
+    pa->dl = dlopen("libpulse.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!pa->dl) return -1;
+#define LOAD(f, s) do { *(void **)(&pa->f) = dlsym(pa->dl, s); \
+    if (!pa->f) { dlclose(pa->dl); pa->dl = NULL; return -1; } } while (0)
+    LOAD(ml_new,              "pa_threaded_mainloop_new");
+    LOAD(ml_free,             "pa_threaded_mainloop_free");
+    LOAD(ml_start,            "pa_threaded_mainloop_start");
+    LOAD(ml_stop,             "pa_threaded_mainloop_stop");
+    LOAD(ml_lock,             "pa_threaded_mainloop_lock");
+    LOAD(ml_unlock,           "pa_threaded_mainloop_unlock");
+    LOAD(ml_wait,             "pa_threaded_mainloop_wait");
+    LOAD(ml_signal,           "pa_threaded_mainloop_signal");
+    LOAD(ml_get_api,          "pa_threaded_mainloop_get_api");
+    LOAD(ctx_new,             "pa_context_new");
+    LOAD(ctx_unref,           "pa_context_unref");
+    LOAD(ctx_connect,         "pa_context_connect");
+    LOAD(ctx_disconnect,      "pa_context_disconnect");
+    LOAD(ctx_set_state_cb,    "pa_context_set_state_callback");
+    LOAD(ctx_get_state,       "pa_context_get_state");
+    LOAD(st_new,              "pa_stream_new");
+    LOAD(st_unref,            "pa_stream_unref");
+    LOAD(st_connect_playback, "pa_stream_connect_playback");
+    LOAD(st_connect_record,   "pa_stream_connect_record");
+    LOAD(st_disconnect,       "pa_stream_disconnect");
+    LOAD(st_set_state_cb,     "pa_stream_set_state_callback");
+    LOAD(st_set_write_cb,     "pa_stream_set_write_callback");
+    LOAD(st_set_read_cb,      "pa_stream_set_read_callback");
+    LOAD(st_get_state,        "pa_stream_get_state");
+    LOAD(st_begin_write,      "pa_stream_begin_write");
+    LOAD(st_write,            "pa_stream_write");
+    LOAD(st_peek,             "pa_stream_peek");
+    LOAD(st_drop,             "pa_stream_drop");
+#undef LOAD
+    return 0;
+}
+
+typedef enum {
+    HDA_BK_JACK = 0,
+    HDA_BK_PULSE,
+    HDA_BK_CLOCK,
+} HdaBackendKind;
+
+/* Simple lock-free SPSC mic ring for Pulse capture -> Word Clock tick */
+#define PULSE_MIC_RING_FRAMES 4096u
+
+typedef struct {
+    NtHdaCore      *hda;
+    int             num_slots;
+    HdaBackendKind  backend_kind;
+    char            client_name[64];
+    char            target_sink[192]; /* "auto", "physical", or explicit sink name */
+    char            resolved_target[192];
+    char            status_file[256];
+
+    volatile int      audio_alive;
     volatile uint32_t host_rate;
     volatile uint32_t quantum_frames;
-    volatile int  rt_prio;
-    int           rt_checked;
-    jack_client_t *jc;
-    jack_port_t   *out_l[NT_HDA_MAX_OUT_SLOTS];
-    jack_port_t   *out_r[NT_HDA_MAX_OUT_SLOTS];
-    jack_port_t   *in_l;
-    jack_port_t   *in_r;
-    pthread_t     fallback_thr;
-    int           fallback_started;
+    volatile int      rt_prio;
+    int               rt_checked;
+
+    /* PipeWire-JACK state */
+    jack_client_t  *jc;
+    jack_port_t    *out_l[NT_HDA_MAX_OUT_SLOTS];
+    jack_port_t    *out_r[NT_HDA_MAX_OUT_SLOTS];
+    jack_port_t    *in_l;
+    jack_port_t    *in_r;
+
+    /* PipeWire-Pulse state */
+    PaApi                 pa;
+    pa_threaded_mainloop *pa_ml;
+    pa_context           *pa_ctx;
+    pa_stream            *pa_play[NT_HDA_MAX_OUT_SLOTS];
+    pa_stream            *pa_rec;
+    float                 mic_l[PULSE_MIC_RING_FRAMES];
+    float                 mic_r[PULSE_MIC_RING_FRAMES];
+    uint32_t              mic_w;
+    uint32_t              mic_r_idx;
+
+    pthread_t       fallback_thr;
+    int             fallback_started;
 } NtHdaAudioClock;
 
-static int jack_process_cb(jack_nframes_t nframes, void *arg) {
-    NtHdaAudioClock *ac = (NtHdaAudioClock *)arg;
-    if (!ac->rt_checked) {
-        ac->rt_checked = 1;
-        int pol = 0;
-        struct sched_param sp;
-        memset(&sp, 0, sizeof(sp));
-        if (pthread_getschedparam(pthread_self(), &pol, &sp) == 0 &&
-            (pol == SCHED_FIFO || pol == SCHED_RR) && sp.sched_priority > 0) {
-            ac->rt_prio = sp.sched_priority;
+static void promote_current_rt(NtHdaAudioClock *ac) {
+    if (ac->rt_checked) return;
+    ac->rt_checked = 1;
+    int pol = 0;
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    if (pthread_getschedparam(pthread_self(), &pol, &sp) == 0 &&
+        (pol == SCHED_FIFO || pol == SCHED_RR) && sp.sched_priority > 0) {
+        ac->rt_prio = sp.sched_priority;
+        return;
+    }
+    sp.sched_priority = 50;
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0) {
+        ac->rt_prio = 50;
+    }
+}
+
+/* Query default PulseAudio/PipeWire sink name via pactl (best-effort) */
+static int query_default_sink(char *out, size_t cap) {
+    out[0] = '\0';
+    FILE *fp = popen("pactl get-default-sink 2>/dev/null", "r");
+    if (!fp) return -1;
+    if (fgets(out, (int)cap, fp)) {
+        size_t n = strlen(out);
+        while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) {
+            out[--n] = '\0';
         }
     }
+    pclose(fp);
+    return out[0] ? 0 : -1;
+}
+
+/* ---- PipeWire-JACK Word-Clock backend ---- */
+static int jack_process_cb(jack_nframes_t nframes, void *arg) {
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)arg;
+    promote_current_rt(ac);
     ac->quantum_frames = (uint32_t)nframes;
+
     float *ol[NT_HDA_MAX_OUT_SLOTS];
     float *or_[NT_HDA_MAX_OUT_SLOTS];
     for (int s = 0; s < ac->num_slots; s++) {
@@ -78,7 +241,26 @@ static int jack_process_cb(jack_nframes_t nframes, void *arg) {
 static void jack_shutdown_cb(void *arg) {
     NtHdaAudioClock *ac = (NtHdaAudioClock *)arg;
     fprintf(stderr, "nt-hda: PipeWire-JACK disconnected — switching to monotonic fallback Word Clock\n");
-    ac->jack_alive = 0;
+    ac->audio_alive = 0;
+}
+
+static int connect_jack_to_sink_prefix(NtHdaAudioClock *ac, const char *sink_name) {
+    char pat[256];
+    snprintf(pat, sizeof(pat), "^%s:", sink_name);
+    const char **ports = jack_get_ports(ac->jc, pat, JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput);
+    if (!ports || !ports[0]) {
+        if (ports) jack_free(ports);
+        return -1;
+    }
+    const char *p_l = ports[0];
+    const char *p_r = ports[1] ? ports[1] : ports[0];
+    for (int s = 0; s < ac->num_slots; s++) {
+        if (ac->out_l[s]) jack_connect(ac->jc, jack_port_name(ac->out_l[s]), p_l);
+        if (ac->out_r[s]) jack_connect(ac->jc, jack_port_name(ac->out_r[s]), p_r);
+    }
+    snprintf(ac->resolved_target, sizeof(ac->resolved_target), "%s", sink_name);
+    jack_free(ports);
+    return 0;
 }
 
 static int start_jack_clock(NtHdaAudioClock *ac) {
@@ -114,17 +296,30 @@ static int start_jack_clock(NtHdaAudioClock *ac) {
         return -1;
     }
 
-    /* Auto-connect all slots to physical playback & mic to physical capture */
-    const char **phys_out = jack_get_ports(ac->jc, NULL, JACK_DEFAULT_AUDIO_TYPE,
-                                           JackPortIsPhysical | JackPortIsInput);
-    if (phys_out && phys_out[0]) {
-        const char *r_target = phys_out[1] ? phys_out[1] : phys_out[0];
-        for (int s = 0; s < ac->num_slots; s++) {
-            if (ac->out_l[s]) jack_connect(ac->jc, jack_port_name(ac->out_l[s]), phys_out[0]);
-            if (ac->out_r[s]) jack_connect(ac->jc, jack_port_name(ac->out_r[s]), r_target);
+    int connected = 0;
+    if (ac->target_sink[0] && strcmp(ac->target_sink, "physical") != 0) {
+        char want[192];
+        if (strcmp(ac->target_sink, "auto") == 0) {
+            if (query_default_sink(want, sizeof(want)) == 0) {
+                connected = (connect_jack_to_sink_prefix(ac, want) == 0);
+            }
+        } else {
+            connected = (connect_jack_to_sink_prefix(ac, ac->target_sink) == 0);
         }
     }
-    if (phys_out) jack_free(phys_out);
+    if (!connected) {
+        const char **phys_out = jack_get_ports(ac->jc, NULL, JACK_DEFAULT_AUDIO_TYPE,
+                                               JackPortIsPhysical | JackPortIsInput);
+        if (phys_out && phys_out[0]) {
+            const char *r_target = phys_out[1] ? phys_out[1] : phys_out[0];
+            for (int s = 0; s < ac->num_slots; s++) {
+                if (ac->out_l[s]) jack_connect(ac->jc, jack_port_name(ac->out_l[s]), phys_out[0]);
+                if (ac->out_r[s]) jack_connect(ac->jc, jack_port_name(ac->out_r[s]), r_target);
+            }
+            snprintf(ac->resolved_target, sizeof(ac->resolved_target), "physical");
+        }
+        if (phys_out) jack_free(phys_out);
+    }
 
     const char **phys_in = jack_get_ports(ac->jc, NULL, JACK_DEFAULT_AUDIO_TYPE,
                                           JackPortIsPhysical | JackPortIsOutput);
@@ -137,12 +332,248 @@ static int start_jack_clock(NtHdaAudioClock *ac) {
 
     ac->host_rate      = (uint32_t)jack_get_sample_rate(ac->jc);
     ac->quantum_frames = (uint32_t)jack_get_buffer_size(ac->jc);
-    ac->jack_alive     = 1;
-    fprintf(stderr, "nt-hda: PipeWire-JACK Word Clock locked (rate=%u Hz, quantum=%u frames, slots=%d)\n",
-            (unsigned)ac->host_rate,
-            (unsigned)ac->quantum_frames,
-            ac->num_slots);
+    ac->audio_alive    = 1;
+    fprintf(stderr, "nt-hda: PipeWire-JACK Word Clock locked (rate=%u Hz, quantum=%u frames, slots=%d, target=%s)\n",
+            (unsigned)ac->host_rate, (unsigned)ac->quantum_frames, ac->num_slots,
+            ac->resolved_target[0] ? ac->resolved_target : "default");
     return 0;
+}
+
+/* ---- PipeWire-Pulse (libpulse.so.0 async callback) backend ---- */
+static void pa_ctx_cb(pa_context *c, void *ud) {
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
+    int st = ac->pa.ctx_get_state(c);
+    if (st == PA_CONTEXT_READY) {
+        promote_current_rt(ac);
+    } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
+        ac->audio_alive = 0;
+    }
+    ac->pa.ml_signal(ac->pa_ml, 0);
+}
+
+static void pa_st_cb(pa_stream *s, void *ud) {
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
+    int st = ac->pa.st_get_state(s);
+    if (st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED) {
+        ac->audio_alive = 0;
+    }
+    ac->pa.ml_signal(ac->pa_ml, 0);
+}
+
+static void pa_rec_cb(pa_stream *s, size_t nbytes, void *ud) {
+    (void)nbytes;
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
+    const size_t fsz = 2 * sizeof(float);
+    for (;;) {
+        const void *data = NULL;
+        size_t len = 0;
+        if (ac->pa.st_peek(s, &data, &len) != 0 || len == 0) break;
+        if (data && len >= fsz) {
+            const float *src = (const float *)data;
+            uint32_t nf = (uint32_t)(len / fsz);
+            uint32_t w = __atomic_load_n(&ac->mic_w, __ATOMIC_RELAXED);
+            for (uint32_t i = 0; i < nf; i++) {
+                uint32_t idx = (w + i) & (PULSE_MIC_RING_FRAMES - 1u);
+                ac->mic_l[idx] = src[i * 2u];
+                ac->mic_r[idx] = src[i * 2u + 1u];
+            }
+            __atomic_store_n(&ac->mic_w, w + nf, __ATOMIC_RELEASE);
+        }
+        ac->pa.st_drop(s);
+    }
+}
+
+static void pa_play_cb(pa_stream *s, size_t nbytes, void *ud) {
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
+    promote_current_rt(ac);
+    const size_t fsz = 2 * sizeof(float);
+    const uint32_t max_nf = 256u;
+
+    float ol_buf[NT_HDA_MAX_OUT_SLOTS][256];
+    float or_buf[NT_HDA_MAX_OUT_SLOTS][256];
+    float *ol_ptrs[NT_HDA_MAX_OUT_SLOTS];
+    float *or_ptrs[NT_HDA_MAX_OUT_SLOTS];
+    for (int sl = 0; sl < ac->num_slots; sl++) {
+        ol_ptrs[sl] = ol_buf[sl];
+        or_ptrs[sl] = or_buf[sl];
+    }
+    float il_buf[256], ir_buf[256];
+
+    while (nbytes >= fsz) {
+        size_t chunk = nbytes;
+        if (chunk > (size_t)max_nf * fsz) chunk = (size_t)max_nf * fsz;
+        void *p0 = NULL;
+        if (ac->pa.st_begin_write(s, &p0, &chunk) != 0 || !p0 || chunk < fsz) break;
+        chunk -= (chunk % fsz);
+        uint32_t nf = (uint32_t)(chunk / fsz);
+        if (nf > max_nf) { nf = max_nf; chunk = (size_t)nf * fsz; }
+
+        /* Pull mic samples if available */
+        uint32_t w = __atomic_load_n(&ac->mic_w, __ATOMIC_ACQUIRE);
+        uint32_t r = ac->mic_r_idx;
+        uint32_t avail = w - r;
+        if (avail > PULSE_MIC_RING_FRAMES) {
+            r = w - nf;
+            avail = nf;
+        }
+        for (uint32_t i = 0; i < nf; i++) {
+            if (i < avail) {
+                uint32_t idx = (r + i) & (PULSE_MIC_RING_FRAMES - 1u);
+                il_buf[i] = ac->mic_l[idx];
+                ir_buf[i] = ac->mic_r[idx];
+            } else {
+                il_buf[i] = 0.0f;
+                ir_buf[i] = 0.0f;
+            }
+        }
+        ac->mic_r_idx = r + (avail < nf ? avail : nf);
+
+        nt_hda_core_word_clock_tick(ac->hda, ol_ptrs, or_ptrs, ac->num_slots, il_buf, ir_buf, nf);
+
+        float *dst0 = (float *)p0;
+        for (uint32_t i = 0; i < nf; i++) {
+            dst0[i * 2u]      = ol_buf[0][i];
+            dst0[i * 2u + 1u] = or_buf[0][i];
+        }
+        ac->pa.st_write(s, p0, chunk, NULL, 0, PA_SEEK_RELATIVE);
+
+        /* Write secondary slots in lockstep if multi-slot pool is enabled */
+        for (int sl = 1; sl < ac->num_slots; sl++) {
+            if (!ac->pa_play[sl]) continue;
+            void *ps = NULL;
+            size_t sz = chunk;
+            if (ac->pa.st_begin_write(ac->pa_play[sl], &ps, &sz) == 0 && ps && sz >= chunk) {
+                float *ds = (float *)ps;
+                for (uint32_t i = 0; i < nf; i++) {
+                    ds[i * 2u]      = ol_buf[sl][i];
+                    ds[i * 2u + 1u] = or_buf[sl][i];
+                }
+                ac->pa.st_write(ac->pa_play[sl], ps, chunk, NULL, 0, PA_SEEK_RELATIVE);
+            }
+        }
+
+        nbytes -= chunk;
+    }
+}
+
+static int start_pulse_clock(NtHdaAudioClock *ac) {
+    if (load_pa_api(&ac->pa) != 0) {
+        fprintf(stderr, "nt-hda: libpulse.so.0 unavailable; using monotonic fallback clock\n");
+        return -1;
+    }
+
+    ac->pa_ml = ac->pa.ml_new();
+    if (!ac->pa_ml) return -1;
+    ac->pa.ml_lock(ac->pa_ml);
+
+    ac->pa_ctx = ac->pa.ctx_new(ac->pa.ml_get_api(ac->pa_ml), ac->client_name);
+    if (!ac->pa_ctx) goto fail_unlock;
+
+    ac->pa.ctx_set_state_cb(ac->pa_ctx, pa_ctx_cb, ac);
+    if (ac->pa.ctx_connect(ac->pa_ctx, NULL, 0, NULL) != 0) goto fail_unlock;
+    if (ac->pa.ml_start(ac->pa_ml) != 0) goto fail_unlock;
+
+    while (!g_quit) {
+        int st = ac->pa.ctx_get_state(ac->pa_ctx);
+        if (st == PA_CONTEXT_READY) break;
+        if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) goto fail_unlock;
+        ac->pa.ml_wait(ac->pa_ml);
+    }
+
+    pa_sample_spec ss = { .format = PA_SAMPLE_FLOAT32LE, .rate = 48000u, .channels = 2 };
+    const uint32_t qframes = 128u;
+    const uint32_t qbytes  = qframes * 2u * (uint32_t)sizeof(float);
+    pa_buffer_attr attr;
+    attr.maxlength = qbytes * 4u;
+    attr.tlength   = qbytes * 2u; /* ~5.33 ms PipeWire-Pulse target buffer */
+    attr.prebuf    = qbytes;
+    attr.minreq    = qbytes;
+    attr.fragsize  = qbytes;
+
+    const char *sink_arg = NULL;
+    if (ac->target_sink[0] && strcmp(ac->target_sink, "auto") != 0 && strcmp(ac->target_sink, "physical") != 0) {
+        sink_arg = ac->target_sink;
+        snprintf(ac->resolved_target, sizeof(ac->resolved_target), "%s", ac->target_sink);
+    } else {
+        if (query_default_sink(ac->resolved_target, sizeof(ac->resolved_target)) != 0) {
+            snprintf(ac->resolved_target, sizeof(ac->resolved_target), "default");
+        }
+    }
+
+    int flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE;
+    for (int sl = 0; sl < ac->num_slots; sl++) {
+        char sname[64];
+        if (sl == 0) snprintf(sname, sizeof(sname), "Windows Audio (nt-hda)");
+        else         snprintf(sname, sizeof(sname), "Windows Slot %d (nt-hda)", sl);
+        ac->pa_play[sl] = ac->pa.st_new(ac->pa_ctx, sname, &ss, NULL);
+        if (!ac->pa_play[sl]) goto fail_unlock;
+        ac->pa.st_set_state_cb(ac->pa_play[sl], pa_st_cb, ac);
+        if (sl == 0) ac->pa.st_set_write_cb(ac->pa_play[sl], pa_play_cb, ac);
+        if (ac->pa.st_connect_playback(ac->pa_play[sl], sink_arg, &attr, flags, NULL, NULL) != 0) {
+            goto fail_unlock;
+        }
+    }
+
+    /* Connect optional mic capture stream */
+    ac->pa_rec = ac->pa.st_new(ac->pa_ctx, "Windows Mic (nt-hda)", &ss, NULL);
+    if (ac->pa_rec) {
+        ac->pa.st_set_state_cb(ac->pa_rec, pa_st_cb, ac);
+        ac->pa.st_set_read_cb(ac->pa_rec, pa_rec_cb, ac);
+        if (ac->pa.st_connect_record(ac->pa_rec, NULL, &attr, flags) != 0) {
+            ac->pa.st_unref(ac->pa_rec);
+            ac->pa_rec = NULL;
+        }
+    }
+
+    while (!g_quit) {
+        int st = ac->pa.st_get_state(ac->pa_play[0]);
+        if (st == PA_STREAM_READY) break;
+        if (st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED) goto fail_unlock;
+        ac->pa.ml_wait(ac->pa_ml);
+    }
+
+    ac->host_rate      = 48000u;
+    ac->quantum_frames = qframes;
+    ac->audio_alive    = 1;
+    ac->pa.ml_unlock(ac->pa_ml);
+    fprintf(stderr, "nt-hda: PipeWire-Pulse Word Clock locked (rate=48000 Hz, chunk=%u frames, slots=%d, target=%s)\n",
+            (unsigned)qframes, ac->num_slots, ac->resolved_target);
+    return 0;
+
+fail_unlock:
+    ac->pa.ml_unlock(ac->pa_ml);
+    fprintf(stderr, "nt-hda: PipeWire-Pulse init failed; using monotonic fallback clock\n");
+    return -1;
+}
+
+static void stop_pulse_clock(NtHdaAudioClock *ac) {
+    if (!ac->pa_ml) return;
+    ac->pa.ml_lock(ac->pa_ml);
+    for (int sl = 0; sl < ac->num_slots; sl++) {
+        if (ac->pa_play[sl]) {
+            ac->pa.st_disconnect(ac->pa_play[sl]);
+            ac->pa.st_unref(ac->pa_play[sl]);
+            ac->pa_play[sl] = NULL;
+        }
+    }
+    if (ac->pa_rec) {
+        ac->pa.st_disconnect(ac->pa_rec);
+        ac->pa.st_unref(ac->pa_rec);
+        ac->pa_rec = NULL;
+    }
+    if (ac->pa_ctx) {
+        ac->pa.ctx_disconnect(ac->pa_ctx);
+        ac->pa.ctx_unref(ac->pa_ctx);
+        ac->pa_ctx = NULL;
+    }
+    ac->pa.ml_unlock(ac->pa_ml);
+    ac->pa.ml_stop(ac->pa_ml);
+    ac->pa.ml_free(ac->pa_ml);
+    ac->pa_ml = NULL;
+    if (ac->pa.dl) {
+        dlclose(ac->pa.dl);
+        ac->pa.dl = NULL;
+    }
 }
 
 static void write_status_json(const NtHdaAudioClock *ac) {
@@ -166,16 +597,23 @@ static void write_status_json(const NtHdaAudioClock *ac) {
     }
     pthread_mutex_unlock(&ac->hda->lock);
 
-    uint32_t rate    = ac->jack_alive ? ac->host_rate : 48000u;
-    uint32_t quantum = ac->jack_alive ? ac->quantum_frames : 256u;
+    uint32_t rate    = ac->audio_alive ? ac->host_rate : 48000u;
+    uint32_t quantum = ac->audio_alive ? ac->quantum_frames : 256u;
     if (rate == 0) rate = 48000u;
     if (quantum == 0) quantum = 128u;
     double est_ms = (double)quantum * 1000.0 / (double)rate;
-    const char *bk = ac->jack_alive ? "nt-hda (PipeWire-JACK)" : "nt-hda (Monotonic Clock)";
+    if (ac->audio_alive && ac->backend_kind == HDA_BK_PULSE) {
+        est_ms *= 2.0; /* PipeWire-Pulse double-chunk tlength (~5.3 ms) */
+    }
+    const char *bk = "nt-hda (Monotonic Clock)";
+    if (ac->audio_alive) {
+        bk = (ac->backend_kind == HDA_BK_PULSE) ? "nt-hda (PipeWire-Pulse)" : "nt-hda (PipeWire-JACK)";
+    }
 
     fprintf(f,
             "{\"ok\":true,\"mode\":\"hda\",\"pid\":%d,\"host_alive\":true,"
-            "\"agent_alive\":%s,\"backend\":\"%s\",\"host_rate\":%u,"
+            "\"agent_alive\":%s,\"backend\":\"%s\",\"hda_backend\":\"%s\","
+            "\"target_sink\":\"%s\",\"host_rate\":%u,"
             "\"quantum_frames\":%u,\"est_play_latency_ms\":%.2f,"
             "\"rt_enabled\":%s,\"rt_prio\":%d,\"slots\":%d,"
             "\"active_out_streams\":%d,\"active_in_streams\":%d,"
@@ -184,6 +622,8 @@ static void write_status_json(const NtHdaAudioClock *ac) {
             (int)getpid(),
             verbs > 0 ? "true" : "false",
             bk,
+            (ac->backend_kind == HDA_BK_PULSE) ? "pulse" : (ac->backend_kind == HDA_BK_JACK ? "jack" : "clock"),
+            ac->resolved_target[0] ? ac->resolved_target : "auto",
             (unsigned)rate,
             (unsigned)quantum,
             est_ms,
@@ -199,11 +639,11 @@ static void write_status_json(const NtHdaAudioClock *ac) {
     rename(tmp, ac->status_file);
 }
 
-/* Fallback 48 kHz / 256-frame (5.333 ms) Word Clock ticker when JACK is offline/swapping */
+/* Fallback 48 kHz / 256-frame (5.333 ms) Word Clock ticker & 1 Hz telemetry writer */
 static void *fallback_clock_thread(void *arg) {
     NtHdaAudioClock *ac = (NtHdaAudioClock *)arg;
     const uint32_t quantum = 256u;
-    const uint64_t period_ns = 5333333ULL; /* 256 / 48000 s */
+    const uint64_t period_ns = 5333333ULL;
 
     struct timespec next_ts;
     clock_gettime(CLOCK_MONOTONIC, &next_ts);
@@ -217,10 +657,10 @@ static void *fallback_clock_thread(void *arg) {
             next_ts.tv_nsec -= 1000000000L;
         }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
-        if (!ac->jack_alive) {
+        if (!ac->audio_alive) {
             nt_hda_core_word_clock_tick(ac->hda, NULL, NULL, 0, NULL, NULL, quantum);
         }
-        if (++status_div >= 180) { /* ~1 Hz telemetry refresh */
+        if (++status_div >= 180) {
             status_div = 0;
             write_status_json(ac);
         }
@@ -235,24 +675,28 @@ static void usage(const char *argv0) {
         "  --qmp <path>        Hot-plug into running QEMU via QMP UNIX socket\n"
         "  --virsh <vm>        Hot-plug into running libvirt VM via virsh --pass-fds\n"
         "  --bus <id>          PCI bridge bus id for --qmp/--virsh (e.g. pci.16)\n"
+        "  --addr <hex>        PCI slot address on SHPC bridge (e.g. 0x2; avoid 0x0)\n"
         "  --id <id>           PCI device id for --qmp/--virsh (default: nthda0)\n"
         "  --slots <1..15>     Output DAC/Pin slots (default: 1; use 15 for 14+1 pool)\n"
-        "  --backend <mode>    Word clock source: jack (default, PipeWire-JACK) | clock\n"
-        "  --name <str>        PipeWire/JACK client name (default: nt-hda)\n"
+        "  --backend <mode>    Audio backend: jack (PipeWire-JACK) | pulse (PipeWire-Pulse) | clock\n"
+        "  --target <sink>     Output target: auto (default sink, e.g. viper) | physical | <sink_name>\n"
+        "  --name <str>        Client name (default: nt-hda)\n"
         "  --status-file <p>   Write live JSON telemetry periodically to path\n",
         argv0);
 }
 
 int main(int argc, char **argv) {
-    int         sock_fd = -1;
-    const char *qmp_path = NULL;
-    const char *virsh_vm = NULL;
-    const char *pci_bus  = NULL;
-    const char *dev_id   = "nthda0";
-    int         slots    = 1;
-    int         use_jack = 1;
-    const char *cname    = "nt-hda";
-    const char *st_file  = NULL;
+    int            sock_fd  = -1;
+    const char    *qmp_path = NULL;
+    const char    *virsh_vm = NULL;
+    const char    *pci_bus  = NULL;
+    const char    *pci_addr = "0x2";
+    const char    *dev_id   = "nthda0";
+    int            slots    = 1;
+    HdaBackendKind bk_kind  = HDA_BK_JACK;
+    const char    *target   = "auto";
+    const char    *cname    = "nt-hda";
+    const char    *st_file  = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--fd") == 0 && i + 1 < argc) {
@@ -263,14 +707,19 @@ int main(int argc, char **argv) {
             virsh_vm = argv[++i];
         } else if (strcmp(argv[i], "--bus") == 0 && i + 1 < argc) {
             pci_bus = argv[++i];
+        } else if (strcmp(argv[i], "--addr") == 0 && i + 1 < argc) {
+            pci_addr = argv[++i];
         } else if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) {
             dev_id = argv[++i];
         } else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) {
             slots = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
             const char *b = argv[++i];
-            if (strcmp(b, "clock") == 0) use_jack = 0;
-            else use_jack = 1;
+            if (strcmp(b, "clock") == 0)      bk_kind = HDA_BK_CLOCK;
+            else if (strcmp(b, "pulse") == 0) bk_kind = HDA_BK_PULSE;
+            else                              bk_kind = HDA_BK_JACK;
+        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+            target = argv[++i];
         } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
             cname = argv[++i];
         } else if (strcmp(argv[i], "--status-file") == 0 && i + 1 < argc) {
@@ -299,7 +748,7 @@ int main(int argc, char **argv) {
 
     NtHdaMpQemu *tr = NULL;
     if (virsh_vm) {
-        tr = nt_hda_mpqemu_attach_virsh(&hda, virsh_vm, pci_bus, dev_id);
+        tr = nt_hda_mpqemu_attach_virsh(&hda, virsh_vm, pci_bus, pci_addr, dev_id);
     } else if (qmp_path) {
         tr = nt_hda_mpqemu_attach_qmp(&hda, qmp_path, pci_bus, dev_id);
     } else {
@@ -310,7 +759,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Wire KVM irqfd callback now that transport exists */
     pthread_mutex_lock(&hda.lock);
     hda.irq_cb     = nt_hda_mpqemu_irq_cb;
     hda.irq_opaque = tr;
@@ -318,15 +766,18 @@ int main(int argc, char **argv) {
 
     NtHdaAudioClock ac;
     memset(&ac, 0, sizeof(ac));
-    ac.hda       = &hda;
-    ac.num_slots = hda.num_out_slots;
-    ac.use_jack  = use_jack;
+    ac.hda          = &hda;
+    ac.num_slots    = hda.num_out_slots;
+    ac.backend_kind = bk_kind;
     snprintf(ac.client_name, sizeof(ac.client_name), "%s", cname);
+    snprintf(ac.target_sink, sizeof(ac.target_sink), "%s", target);
     if (st_file) {
         snprintf(ac.status_file, sizeof(ac.status_file), "%s", st_file);
     }
 
-    if (use_jack) {
+    if (bk_kind == HDA_BK_PULSE) {
+        start_pulse_clock(&ac);
+    } else if (bk_kind == HDA_BK_JACK) {
         start_jack_clock(&ac);
     }
     if (pthread_create(&ac.fallback_thr, NULL, fallback_clock_thread, &ac) == 0) {
@@ -341,6 +792,8 @@ int main(int argc, char **argv) {
         jack_client_close(ac.jc);
         ac.jc = NULL;
     }
+    stop_pulse_clock(&ac);
+
     if (ac.fallback_started) {
         pthread_join(ac.fallback_thr, NULL);
     }

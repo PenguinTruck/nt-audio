@@ -424,6 +424,7 @@ static int run_virsh_qmp(const char *vm_name, const char *json_cmd, int pass_fd)
 NtHdaMpQemu *nt_hda_mpqemu_attach_virsh(NtHdaCore *hda,
                                         const char *vm_name,
                                         const char *pci_bus,
+                                        const char *pci_addr,
                                         const char *dev_id) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
@@ -453,7 +454,12 @@ NtHdaMpQemu *nt_hda_mpqemu_attach_virsh(NtHdaCore *hda,
     snprintf(t->virsh_vm, sizeof(t->virsh_vm), "%s", vm_name);
     snprintf(t->dev_id, sizeof(t->dev_id), "%s", id);
 
-    if (pci_bus && pci_bus[0]) {
+    if (pci_bus && pci_bus[0] && pci_addr && pci_addr[0]) {
+        snprintf(cmd, sizeof(cmd),
+                 "{\"execute\":\"device_add\",\"arguments\":{"
+                 "\"driver\":\"x-pci-proxy-dev\",\"id\":\"%s\",\"bus\":\"%s\",\"addr\":\"%s\",\"fd\":\"%s\"}}",
+                 id, pci_bus, pci_addr, fdname);
+    } else if (pci_bus && pci_bus[0]) {
         snprintf(cmd, sizeof(cmd),
                  "{\"execute\":\"device_add\",\"arguments\":{"
                  "\"driver\":\"x-pci-proxy-dev\",\"id\":\"%s\",\"bus\":\"%s\",\"fd\":\"%s\"}}",
