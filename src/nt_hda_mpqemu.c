@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -219,8 +220,18 @@ static int send_ret(int fd, uint64_t val) {
     return send_all(fd, &rep, MP_HDR_SIZE + sizeof(uint64_t));
 }
 
+static void promote_transport_rt(void) {
+    /* Keep MMIO/IRQ helper threads below Word-Clock FF 50 but above nice-0 batch
+     * workloads so hda->lock acquisition never stalls behind saturated E-cores. */
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 40;
+    (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+}
+
 static void *resample_thread_fn(void *arg) {
     NtHdaMpQemu *t = (NtHdaMpQemu *)arg;
+    promote_transport_rt();
     for (;;) {
         struct pollfd pfds[2] = {
             { .fd = t->stop_pipe[0], .events = POLLIN },
@@ -494,6 +505,7 @@ NtHdaMpQemu *nt_hda_mpqemu_attach_virsh(NtHdaCore *hda,
 
 int nt_hda_mpqemu_serve(NtHdaMpQemu *t, volatile sig_atomic_t *quit) {
     int qmp_reply_pending = (t->qmp_fd >= 0);
+    promote_transport_rt();
 
     while (!quit || !*quit) {
         struct pollfd pfds[2];
