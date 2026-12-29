@@ -98,6 +98,8 @@ typedef struct {
     void                  (*st_set_read_cb)(pa_stream *, pa_stream_request_cb_t, void *);
     void                  (*st_set_underflow_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
     void                  (*st_set_overflow_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
+    const pa_buffer_attr *(*st_get_buffer_attr)(pa_stream *);
+    int                   (*st_get_latency)(pa_stream *, uint64_t *, int *);
     int                   (*st_get_state)(const pa_stream *);
     int                   (*st_begin_write)(pa_stream *, void **, size_t *);
     int                   (*st_write)(pa_stream *, const void *, size_t, pa_free_cb_t, int64_t, int);
@@ -136,6 +138,8 @@ static int load_pa_api(PaApi *pa) {
     LOAD(st_set_read_cb,      "pa_stream_set_read_callback");
     *(void **)(&pa->st_set_underflow_cb) = dlsym(pa->dl, "pa_stream_set_underflow_callback");
     *(void **)(&pa->st_set_overflow_cb)  = dlsym(pa->dl, "pa_stream_set_overflow_callback");
+    *(void **)(&pa->st_get_buffer_attr)  = dlsym(pa->dl, "pa_stream_get_buffer_attr");
+    *(void **)(&pa->st_get_latency)      = dlsym(pa->dl, "pa_stream_get_latency");
     LOAD(st_get_state,        "pa_stream_get_state");
     LOAD(st_begin_write,      "pa_stream_begin_write");
     LOAD(st_write,            "pa_stream_write");
@@ -166,6 +170,9 @@ typedef struct {
     volatile int      audio_alive;
     volatile uint32_t host_rate;
     volatile uint32_t quantum_frames;
+    volatile uint32_t pulse_tlen_frames;
+    volatile uint32_t live_latency_us;
+    uint32_t          pa_lat_poll_div;
     volatile int      rt_prio;
     int               rt_checked;
     volatile uint64_t underruns;
@@ -405,6 +412,27 @@ static void pa_play_cb(pa_stream *s, size_t nbytes, void *ud) {
     NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
     promote_current_rt(ac);
     const size_t fsz = 2 * sizeof(float);
+    /* Periodically sample real negotiated PipeWire-Pulse buffer & latency (~6 Hz) */
+    if ((++ac->pa_lat_poll_div & 63u) == 1u) {
+        if (ac->pa.st_get_buffer_attr) {
+            const pa_buffer_attr *ba = ac->pa.st_get_buffer_attr(s);
+            if (ba) {
+                if (ba->minreq >= fsz) {
+                    __atomic_store_n(&ac->quantum_frames, (uint32_t)(ba->minreq / fsz), __ATOMIC_RELAXED);
+                }
+                if (ba->tlength >= fsz) {
+                    __atomic_store_n(&ac->pulse_tlen_frames, (uint32_t)(ba->tlength / fsz), __ATOMIC_RELAXED);
+                }
+            }
+        }
+        if (ac->pa.st_get_latency) {
+            uint64_t lat_us = 0;
+            int neg = 0;
+            if (ac->pa.st_get_latency(s, &lat_us, &neg) == 0 && !neg && lat_us > 0 && lat_us < 2000000ULL) {
+                __atomic_store_n(&ac->live_latency_us, (uint32_t)lat_us, __ATOMIC_RELAXED);
+            }
+        }
+    }
     /* Tick at most 128 frames (1 half-buffer of a 256-frame low-latency BDL) per call so
      * LPIB advances cleanly past each IOC boundary instead of wrapping an entire cbl=2048 ring. */
     const uint32_t max_nf = 128u;
@@ -640,7 +668,13 @@ static void write_status_json(const NtHdaAudioClock *ac) {
     if (quantum == 0) quantum = 128u;
     double est_ms = (double)quantum * 1000.0 / (double)rate;
     if (ac->audio_alive && ac->backend_kind == HDA_BK_PULSE) {
-        est_ms *= 3.0; /* PipeWire-Pulse triple-chunk tlength (~8.0 ms) */
+        uint32_t live_us = __atomic_load_n(&ac->live_latency_us, __ATOMIC_RELAXED);
+        uint32_t tlen_f  = __atomic_load_n(&ac->pulse_tlen_frames, __ATOMIC_RELAXED);
+        if (live_us > 0) {
+            est_ms = (double)live_us / 1000.0;
+        } else if (tlen_f > 0) {
+            est_ms = (double)tlen_f * 1000.0 / (double)rate;
+        }
     }
     const char *bk = "nt-hda (Monotonic Clock)";
     if (ac->audio_alive) {
