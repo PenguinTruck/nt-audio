@@ -405,7 +405,9 @@ static void pa_play_cb(pa_stream *s, size_t nbytes, void *ud) {
     NtHdaAudioClock *ac = (NtHdaAudioClock *)ud;
     promote_current_rt(ac);
     const size_t fsz = 2 * sizeof(float);
-    const uint32_t max_nf = 256u;
+    /* Tick at most 128 frames (1 half-buffer of a 256-frame low-latency BDL) per call so
+     * LPIB advances cleanly past each IOC boundary instead of wrapping an entire cbl=2048 ring. */
+    const uint32_t max_nf = 128u;
 
     float ol_buf[NT_HDA_MAX_OUT_SLOTS][256];
     float or_buf[NT_HDA_MAX_OUT_SLOTS][256];
