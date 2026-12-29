@@ -201,6 +201,8 @@ static void test_bdl_dma_playback_and_capture(void) {
     assert(fabsf(out_l0[0] - 0.5f) < 1e-5f);
     assert(fabsf(out_r0[255] - (-0.25f)) < 1e-5f);
     assert(nt_hda_core_mmio_read(&hda, sd1 + HDA_SD_LPIB, 4) == 1024u);
+    /* Verify Intel HDA 0x2000 alias page (WaveRT user-mode LPIB mirror!) */
+    assert(nt_hda_core_mmio_read(&hda, 0x2000u + sd1 + HDA_SD_LPIB, 4) == 1024u);
     /* Verify DMA Position Buffer in Guest RAM matches LPIB! */
     uint32_t dpl_sd1 = 0;
     memcpy(&dpl_sd1, ram + 1 * 8, 4);

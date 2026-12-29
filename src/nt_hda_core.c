@@ -321,6 +321,23 @@ static uint8_t read_byte_locked(NtHdaCore *hda, uint32_t off) {
     uint32_t reg = 0;
     uint32_t shift = 0;
 
+    /* Intel HDA 1.0a Section 3.3.37: 0x2000 alias page (read-only WALCLK & SDnLPIB for WaveRT!) */
+    if (off >= 0x2000u && off < 0x3000u) {
+        uint32_t aliased = off - 0x2000u;
+        if (aliased >= HDA_REG_WALCLK && aliased < HDA_REG_WALCLK + 4u) {
+            off = aliased;
+        } else if (aliased >= HDA_REG_SD_BASE) {
+            uint32_t soff = (aliased - HDA_REG_SD_BASE) % HDA_REG_SD_STRIDE;
+            if (soff >= HDA_SD_LPIB && soff < HDA_SD_LPIB + 4u) {
+                off = aliased;
+            } else {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+    }
+
     if (off >= HDA_REG_SD_BASE) {
         uint32_t rel = off - HDA_REG_SD_BASE;
         int idx = (int)(rel / HDA_REG_SD_STRIDE);
