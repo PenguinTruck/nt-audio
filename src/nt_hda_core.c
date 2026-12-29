@@ -226,7 +226,18 @@ void nt_hda_core_init(NtHdaCore *hda, int num_out_slots,
     if (num_out_slots < 1) num_out_slots = 1;
     if (num_out_slots > NT_HDA_MAX_OUT_SLOTS) num_out_slots = NT_HDA_MAX_OUT_SLOTS;
     memset(hda, 0, sizeof(*hda));
-    pthread_mutex_init(&hda->lock, NULL);
+    {
+        pthread_mutexattr_t mattr;
+        if (pthread_mutexattr_init(&mattr) == 0) {
+            pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
+            if (pthread_mutex_init(&hda->lock, &mattr) != 0) {
+                pthread_mutex_init(&hda->lock, NULL);
+            }
+            pthread_mutexattr_destroy(&mattr);
+        } else {
+            pthread_mutex_init(&hda->lock, NULL);
+        }
+    }
     hda->num_in_streams = NT_HDA_MAX_IN_STREAMS;
     hda->num_out_slots  = num_out_slots;
     hda->num_streams    = hda->num_in_streams + hda->num_out_slots;

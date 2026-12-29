@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -813,6 +814,9 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 2;
     }
+
+    /* Elevate MMIO/IRQ helper threads ahead of nice-0 batch jobs (pairs with PTHREAD_PRIO_INHERIT) */
+    (void)setpriority(PRIO_PROCESS, 0, -15);
 
     signal(SIGINT,  on_sig);
     signal(SIGTERM, on_sig);
