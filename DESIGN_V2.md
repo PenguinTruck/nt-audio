@@ -25,12 +25,17 @@ Before/alongside `nt-hda`, `nt-audio` v1 remains the universal zero-patch backen
 - Crossing independent VM vs host clocks forces software resampling and an extra cross-clock jitter cushion (~2.67 ms).
 
 ### Solution: Custom `nt-hda` Backend Driven by Host Hardware Word Clock
-- **Guest side (Zero Custom Driver)**: Emulates a standard Intel PCH High Definition Audio PCIe controller using Microsoft's inbox signed `hdaudio.sys` (100% anti-cheat safe, works during boot / UAC / Exclusive WASAPI).
-- **Host side (`nt-audio-host` over shared `memfd` + KVM `irqfd`)**:
-  - Reads guest BDL DMA rings directly from guest RAM zero-copy.
-  - Uses the active Linux PipeWire / JACK hardware callback as the **Word Clock** to advance `LPIB` and trigger guest MSI interrupts via `eventfd`/`irqfd`.
+- **Guest side (Zero Custom Driver, Zero VirtIO Fingerprint)**: Emulates a standard Intel PCH High Definition Audio PCIe controller (`8086:293e`, Class `040300`) using Microsoft's inbox signed `hdaudio.sys` (100% anti-cheat safe, works during boot / UAC / Exclusive WASAPI). **VirtIO-Sound (`viosnd.sys`) is explicitly rejected** due to VirtIO driver fingerprinting and inflexible latency/Word-Clock control.
+- **Decoupled Out-of-Process PCIe Transport Layer (`nt_hda_transport.h`)**:
+  - `nt_hda_core.{h,c}` (Intel HDA register file, CORB/RIRB, 15-DAC Codec, BDL DMA engine) is strictly decoupled from the PCIe proxy transport:
+  - **Primary Transport (Stock Ubuntu QEMU 8.2.2 — Zero QEMU Fork)**: Uses stock QEMU's built-in Multi-Process PCIe proxy **`x-pci-proxy-dev`** (`mpqemu` protocol over UNIX socketpair + `SCM_RIGHTS` `memfd` Guest RAM + KVM `irqfd`), requiring **no custom QEMU build**. *(Note: upstream `x-pci-proxy-dev` registers a migration blocker in QEMU 8.2, so VM hibernate/`managedsave` requires detaching/hot-unplugging `x-pci-proxy-dev` or using v1 IVSHMEM mode until `vfio-user-pci` lands.)*
+  - **Future Transport**: Plug-in backend for **`vfio-user-pci`** once mainstream distro QEMU ships it, reusing `nt_hda_core` unchanged.
+  - **Fallback Transport**: Existing `nt-audio` v1 IVSHMEM WASAPI bridge for environments without `x-pci-proxy-dev` or needing live VM snapshots while audio is attached.
+- **Host side (`nt-hda-host` / `nt-audio-host` over shared `memfd` + KVM `irqfd`)**:
+  - Reads guest BDL DMA rings directly from guest RAM zero-copy via `MPQEMU_CMD_SYNC_SYSMEM` (`memfd` `mmap`).
+  - Uses the active Linux PipeWire / JACK hardware callback as the **Word Clock** to advance `LPIB` and trigger guest interrupts via `eventfd`/`irqfd`.
   - **Result**: ~5.3 ms end-to-end latency, **0 software resampling (Bit-Perfect)** on the primary host output, zero Windows loopback daemon overhead.
-  - **Hot-Swap Resilience**: During transient host device switches (e.g. Bluetooth A2DP disconnect/reconnect ~500 ms), `nt-audio-host` seamlessly falls back to a local `CLOCK_MONOTONIC` tick so Windows `hdaudio.sys` never stalls or times out its DMA stream, then re-locks to the new PipeWire sink.
+  - **Hot-Swap Resilience**: During transient host device switches (e.g. Bluetooth A2DP disconnect/reconnect ~500 ms), `nt-hda` seamlessly falls back to a local `CLOCK_MONOTONIC` tick so Windows `hdaudio.sys` never stalls or times out its DMA stream, then re-locks to the new PipeWire sink.
 
 ---
 
