@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Wire protocol definitions matching QEMU 8.2 mpqemu-link on LP64 */
@@ -87,9 +88,12 @@ struct NtHdaMpQemu {
     uint8_t    pci_cfg[256];
     uint32_t   bar0_reg;
 
-    /* Optional QMP hot-plug state */
+    /* Optional QMP / virsh hot-plug state */
     int        qmp_fd;
+    char       virsh_vm[96];
     char       dev_id[64];
+    pid_t      virsh_add_pid;
+    int        peer_closed;
 };
 
 static void init_pci_config(NtHdaMpQemu *t) {
@@ -386,6 +390,102 @@ NtHdaMpQemu *nt_hda_mpqemu_attach_qmp(NtHdaCore *hda,
     return t;
 }
 
+static int run_virsh_qmp(const char *vm_name, const char *json_cmd, int pass_fd) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            close(devnull);
+        }
+        if (pass_fd >= 0) {
+            /* Clear FD_CLOEXEC so virsh inherits pass_fd */
+            int flags = fcntl(pass_fd, F_GETFD);
+            if (flags >= 0) fcntl(pass_fd, F_SETFD, flags & ~FD_CLOEXEC);
+            char fdbuf[16];
+            snprintf(fdbuf, sizeof(fdbuf), "%d", pass_fd);
+            execlp("virsh", "virsh", "-c", "qemu:///system",
+                   "qemu-monitor-command", vm_name,
+                   "--pass-fds", fdbuf, json_cmd, (char *)NULL);
+        } else {
+            execlp("virsh", "virsh", "-c", "qemu:///system",
+                   "qemu-monitor-command", vm_name, json_cmd, (char *)NULL);
+        }
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+NtHdaMpQemu *nt_hda_mpqemu_attach_virsh(NtHdaCore *hda,
+                                        const char *vm_name,
+                                        const char *pci_bus,
+                                        const char *dev_id) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+        return NULL;
+    }
+
+    const char *id = (dev_id && dev_id[0]) ? dev_id : "nthda0";
+    char fdname[96];
+    snprintf(fdname, sizeof(fdname), "%s_fd", id);
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "{\"execute\":\"getfd\",\"arguments\":{\"fdname\":\"%s\"}}", fdname);
+    if (run_virsh_qmp(vm_name, cmd, sv[0]) != 0) {
+        fprintf(stderr, "nt-hda: virsh getfd failed for VM '%s'\n", vm_name);
+        close(sv[0]);
+        close(sv[1]);
+        return NULL;
+    }
+    close(sv[0]);
+
+    NtHdaMpQemu *t = nt_hda_mpqemu_create(hda, sv[1]);
+    if (!t) {
+        close(sv[1]);
+        return NULL;
+    }
+    snprintf(t->virsh_vm, sizeof(t->virsh_vm), "%s", vm_name);
+    snprintf(t->dev_id, sizeof(t->dev_id), "%s", id);
+
+    if (pci_bus && pci_bus[0]) {
+        snprintf(cmd, sizeof(cmd),
+                 "{\"execute\":\"device_add\",\"arguments\":{"
+                 "\"driver\":\"x-pci-proxy-dev\",\"id\":\"%s\",\"bus\":\"%s\",\"fd\":\"%s\"}}",
+                 id, pci_bus, fdname);
+    } else {
+        snprintf(cmd, sizeof(cmd),
+                 "{\"execute\":\"device_add\",\"arguments\":{"
+                 "\"driver\":\"x-pci-proxy-dev\",\"id\":\"%s\",\"fd\":\"%s\"}}",
+                 id, fdname);
+    }
+
+    /* Spawn async child for device_add so serve() answers QEMU's synchronous PCI probe */
+    pid_t pid = fork();
+    if (pid < 0) {
+        nt_hda_mpqemu_destroy(t);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(sv[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            close(devnull);
+        }
+        execlp("virsh", "virsh", "-c", "qemu:///system",
+               "qemu-monitor-command", vm_name, cmd, (char *)NULL);
+        _exit(127);
+    }
+    t->virsh_add_pid = pid;
+    return t;
+}
+
 int nt_hda_mpqemu_serve(NtHdaMpQemu *t, volatile sig_atomic_t *quit) {
     int qmp_reply_pending = (t->qmp_fd >= 0);
 
@@ -405,7 +505,23 @@ int nt_hda_mpqemu_serve(NtHdaMpQemu *t, volatile sig_atomic_t *quit) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (prc == 0) continue;
+        if (prc == 0) {
+            if (t->virsh_add_pid > 0) {
+                int st = 0;
+                if (waitpid(t->virsh_add_pid, &st, WNOHANG) == t->virsh_add_pid) {
+                    t->virsh_add_pid = 0;
+                    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                        fprintf(stderr, "nt-hda: virsh device_add '%s' on '%s' succeeded\n",
+                                t->dev_id, t->virsh_vm);
+                    } else {
+                        fprintf(stderr, "nt-hda: virsh device_add '%s' on '%s' failed\n",
+                                t->dev_id, t->virsh_vm);
+                        return -1;
+                    }
+                }
+            }
+            continue;
+        }
 
         if (nfds == 2 && (pfds[1].revents & POLLIN)) {
             char line[4096];
@@ -429,7 +545,10 @@ int nt_hda_mpqemu_serve(NtHdaMpQemu *t, volatile sig_atomic_t *quit) {
         int nfds_rx = 0;
 
         int r = recv_exact(t->sock_fd, &msg, MP_HDR_SIZE, fds, &nfds_rx);
-        if (r <= 0) break; /* EOF or error */
+        if (r <= 0) {
+            t->peer_closed = 1;
+            break; /* EOF or error */
+        }
 
         if (msg.size > sizeof(msg.data)) {
             fprintf(stderr, "nt-hda: invalid mpqemu payload size %llu\n",
@@ -527,6 +646,17 @@ int nt_hda_mpqemu_serve(NtHdaMpQemu *t, volatile sig_atomic_t *quit) {
 
 void nt_hda_mpqemu_destroy(NtHdaMpQemu *t) {
     if (!t) return;
+    if (t->virsh_add_pid > 0) {
+        int st = 0;
+        waitpid(t->virsh_add_pid, &st, 0);
+        t->virsh_add_pid = 0;
+    }
+    if (t->virsh_vm[0] && t->dev_id[0] && !t->peer_closed) {
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd),
+                 "{\"execute\":\"device_del\",\"arguments\":{\"id\":\"%s\"}}", t->dev_id);
+        (void)run_virsh_qmp(t->virsh_vm, cmd, -1);
+    }
     if (t->qmp_fd >= 0 && t->dev_id[0]) {
         char cmd[256], line[4096];
         snprintf(cmd, sizeof(cmd),

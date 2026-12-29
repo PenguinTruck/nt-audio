@@ -23,6 +23,12 @@ NtHdaMpQemu *nt_hda_mpqemu_attach_qmp(NtHdaCore *hda,
                                       const char *pci_bus,
                                       const char *dev_id);
 
+/* Attach to a running libvirt VM via `virsh qemu-monitor-command --pass-fds` */
+NtHdaMpQemu *nt_hda_mpqemu_attach_virsh(NtHdaCore *hda,
+                                        const char *vm_name,
+                                        const char *pci_bus,
+                                        const char *dev_id);
+
 /* Serve incoming PCIe config / MMIO / SYSMEM / IRQFD messages until EOF or *quit != 0 */
 int          nt_hda_mpqemu_serve(NtHdaMpQemu *t, volatile sig_atomic_t *quit);
 
