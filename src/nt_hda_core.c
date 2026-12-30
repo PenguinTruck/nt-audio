@@ -450,6 +450,7 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
 
     int trigger_corb = 0;
     int trigger_imm  = 0;
+    int stream_state_changed = 0;
 
     for (unsigned i = 0; i < size; i++) {
         uint32_t off = offset + i;
@@ -468,6 +469,7 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
                 s->ctl = (s->ctl & ~0xFFu) | (b & 0x1Fu);
                 if (b & HDA_SD_CTL_SRST) {
                     /* Entering stream reset: zero stream state, keep SRST=1 so guest sees ACK */
+                    if (old_ctl & HDA_SD_CTL_RUN) stream_state_changed = 1;
                     s->ctl     = HDA_SD_CTL_SRST;
                     s->sts     = HDA_SD_STS_FIFORDY;
                     s->lpib    = 0;
@@ -475,6 +477,7 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
                     s->bdl_off = 0;
                 } else if ((old_ctl & HDA_SD_CTL_RUN) == 0 && (s->ctl & HDA_SD_CTL_RUN)) {
                     /* Stream starting fresh */
+                    stream_state_changed = 1;
                     s->sts |= HDA_SD_STS_FIFORDY;
                     if (s->lpib >= s->cbl) {
                         s->lpib = 0;
@@ -484,6 +487,7 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
                     fprintf(stderr, "nt-hda: stream[%d] (%s) START cbl=%u lvi=%u fmt=0x%04x bdpl=0x%08x\n",
                             idx, s->is_output ? "OUT" : "IN", s->cbl, s->lvi, s->fmt, s->bdpl);
                 } else if ((old_ctl & HDA_SD_CTL_RUN) != 0 && (s->ctl & HDA_SD_CTL_RUN) == 0) {
+                    stream_state_changed = 1;
                     fprintf(stderr, "nt-hda: stream[%d] (%s) STOP lpib=%u frames=%llu\n",
                             idx, s->is_output ? "OUT" : "IN", s->lpib,
                             (unsigned long long)s->frames_transferred);
@@ -530,6 +534,7 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
             if (old_crst && !new_crst) {
                 /* Entering controller reset */
                 reset_locked(hda);
+                stream_state_changed = 1;
             } else if (!old_crst && new_crst) {
                 /* Leaving controller reset -> Codec 0 present! */
                 hda->statests = 0x0001u;
@@ -637,7 +642,24 @@ void nt_hda_core_mmio_write(NtHdaCore *hda, uint32_t offset, uint64_t val, unsig
     }
 
     update_irq_locked(hda);
+    NtHdaStreamStateCallback st_cb = NULL;
+    void *st_opaque = NULL;
+    int act_out = 0, act_in = 0;
+    if (stream_state_changed && hda->stream_state_cb) {
+        st_cb     = hda->stream_state_cb;
+        st_opaque = hda->stream_state_opaque;
+        for (int k = 0; k < hda->num_streams; k++) {
+            if (hda->streams[k].ctl & HDA_SD_CTL_RUN) {
+                if (hda->streams[k].is_output) act_out++;
+                else act_in++;
+            }
+        }
+    }
     pthread_mutex_unlock(&hda->lock);
+
+    if (st_cb) {
+        st_cb(st_opaque, act_out, act_in);
+    }
 }
 
 /* Decode HDA SD_FMT -> bytes per sample container & channel count */

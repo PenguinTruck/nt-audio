@@ -17,12 +17,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <jack/jack.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -42,11 +44,13 @@ typedef struct pa_mainloop_api      pa_mainloop_api;
 typedef struct pa_context           pa_context;
 typedef struct pa_stream            pa_stream;
 typedef struct pa_channel_map       pa_channel_map;
+typedef struct pa_operation         pa_operation;
 
 enum { PA_SAMPLE_FLOAT32LE = 5 };
 enum { PA_CONTEXT_READY = 4, PA_CONTEXT_FAILED = 5, PA_CONTEXT_TERMINATED = 6 };
 enum { PA_STREAM_READY = 2, PA_STREAM_FAILED = 3, PA_STREAM_TERMINATED = 4 };
 enum {
+    PA_STREAM_START_CORKED       = 0x0001,
     PA_STREAM_INTERPOLATE_TIMING = 0x0002,
     PA_STREAM_AUTO_TIMING_UPDATE = 0x0008,
     PA_STREAM_ADJUST_LATENCY     = 0x2000
@@ -70,6 +74,7 @@ typedef struct {
 typedef void (*pa_context_notify_cb_t)(pa_context *, void *);
 typedef void (*pa_stream_notify_cb_t)(pa_stream *, void *);
 typedef void (*pa_stream_request_cb_t)(pa_stream *, size_t, void *);
+typedef void (*pa_stream_success_cb_t)(pa_stream *, int, void *);
 typedef void (*pa_free_cb_t)(void *);
 
 typedef struct {
@@ -101,6 +106,10 @@ typedef struct {
     void                  (*st_set_overflow_cb)(pa_stream *, pa_stream_notify_cb_t, void *);
     const pa_buffer_attr *(*st_get_buffer_attr)(pa_stream *);
     int                   (*st_get_latency)(pa_stream *, uint64_t *, int *);
+    pa_operation         *(*st_cork)(pa_stream *, int, pa_stream_success_cb_t, void *);
+    pa_operation         *(*st_flush)(pa_stream *, pa_stream_success_cb_t, void *);
+    pa_operation         *(*st_set_buffer_attr)(pa_stream *, const pa_buffer_attr *, pa_stream_success_cb_t, void *);
+    void                  (*op_unref)(pa_operation *);
     int                   (*st_get_state)(const pa_stream *);
     int                   (*st_begin_write)(pa_stream *, void **, size_t *);
     int                   (*st_write)(pa_stream *, const void *, size_t, pa_free_cb_t, int64_t, int);
@@ -141,6 +150,10 @@ static int load_pa_api(PaApi *pa) {
     *(void **)(&pa->st_set_overflow_cb)  = dlsym(pa->dl, "pa_stream_set_overflow_callback");
     *(void **)(&pa->st_get_buffer_attr)  = dlsym(pa->dl, "pa_stream_get_buffer_attr");
     *(void **)(&pa->st_get_latency)      = dlsym(pa->dl, "pa_stream_get_latency");
+    *(void **)(&pa->st_cork)             = dlsym(pa->dl, "pa_stream_cork");
+    *(void **)(&pa->st_flush)            = dlsym(pa->dl, "pa_stream_flush");
+    *(void **)(&pa->st_set_buffer_attr)  = dlsym(pa->dl, "pa_stream_set_buffer_attr");
+    *(void **)(&pa->op_unref)            = dlsym(pa->dl, "pa_operation_unref");
     LOAD(st_get_state,        "pa_stream_get_state");
     LOAD(st_begin_write,      "pa_stream_begin_write");
     LOAD(st_write,            "pa_stream_write");
@@ -178,6 +191,14 @@ typedef struct {
     int               rt_checked;
     volatile uint64_t underruns;
     volatile uint64_t overruns;
+    /* Power management: event-driven cork/uncork + power-saver buffer scaling + 3ms fade-in */
+    int               pm_efd;
+    volatile int      want_out_active;
+    volatile int      want_in_active;
+    volatile int      play_corked;
+    volatile int      mic_corked;
+    volatile int      power_saver;
+    volatile uint32_t fade_in_rem;
 
     /* PipeWire-JACK state */
     jack_client_t  *jc;
@@ -481,10 +502,21 @@ static void pa_play_cb(pa_stream *s, size_t nbytes, void *ud) {
 
         nt_hda_core_word_clock_tick(ac->hda, ol_ptrs, or_ptrs, ac->num_slots, il_buf, ir_buf, nf);
 
+        /* Smooth 3 ms (144-frame @ 48 kHz) fade-in on uncork to prevent DC-step pops */
+        uint32_t fade_rem = __atomic_load_n(&ac->fade_in_rem, __ATOMIC_ACQUIRE);
+        const uint32_t fade_total = 144u;
         float *dst0 = (float *)p0;
         for (uint32_t i = 0; i < nf; i++) {
-            dst0[i * 2u]      = ol_buf[0][i];
-            dst0[i * 2u + 1u] = or_buf[0][i];
+            float g = 1.0f;
+            if (fade_rem > 0) {
+                g = (float)(fade_total - fade_rem) / (float)fade_total;
+                fade_rem--;
+            }
+            dst0[i * 2u]      = ol_buf[0][i] * g;
+            dst0[i * 2u + 1u] = or_buf[0][i] * g;
+        }
+        if (fade_rem != __atomic_load_n(&ac->fade_in_rem, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&ac->fade_in_rem, fade_rem, __ATOMIC_RELEASE);
         }
         ac->pa.st_write(s, p0, chunk, NULL, 0, PA_SEEK_RELATIVE);
 
@@ -505,6 +537,53 @@ static void pa_play_cb(pa_stream *s, size_t nbytes, void *ud) {
 
         nbytes -= chunk;
     }
+}
+
+static int detect_power_saver(void) {
+    char buf[64];
+    FILE *f = fopen("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "r");
+    if (f) {
+        if (fgets(buf, (int)sizeof(buf), f)) {
+            fclose(f);
+            if (strncmp(buf, "power", 5) == 0 && strncmp(buf, "power_", 6) != 0) return 1;
+            return 0;
+        }
+        fclose(f);
+    }
+    f = fopen("/sys/firmware/acpi/platform_profile", "r");
+    if (f) {
+        if (fgets(buf, (int)sizeof(buf), f)) {
+            fclose(f);
+            if (strncmp(buf, "low-power", 9) == 0) return 1;
+        } else {
+            fclose(f);
+        }
+    }
+    return 0;
+}
+
+static uint32_t fill_pulse_buf_attr(int power_saver, pa_buffer_attr *play_attr, pa_buffer_attr *rec_attr) {
+    const uint32_t qframes = power_saver ? 1024u : 128u;
+    const uint32_t qbytes  = qframes * 2u * (uint32_t)sizeof(float);
+    /* Never set maxlength tight: pipewire-pulse negotiates tlength >= 2..3*qbytes,
+     * so maxlength=(uint32_t)-1 prevents cascading "overrun recover" drops.
+     * In power-saver mode (1024f = 21.3ms / 47Hz), 8x fewer wakeups + ~42ms buffer absorbs
+     * both CPU downclocking and hardware DAC wakeup cleanly. */
+    if (play_attr) {
+        play_attr->maxlength = (uint32_t)-1;
+        play_attr->tlength   = power_saver ? (qbytes * 2u) : (qbytes * 3u);
+        play_attr->prebuf    = power_saver ? qbytes        : (qbytes * 2u);
+        play_attr->minreq    = qbytes;
+        play_attr->fragsize  = (uint32_t)-1;
+    }
+    if (rec_attr) {
+        rec_attr->maxlength  = (uint32_t)-1;
+        rec_attr->tlength    = (uint32_t)-1;
+        rec_attr->prebuf     = (uint32_t)-1;
+        rec_attr->minreq     = (uint32_t)-1;
+        rec_attr->fragsize   = power_saver ? qbytes : (qbytes * 2u);
+    }
+    return qframes;
 }
 
 static int start_pulse_clock(NtHdaAudioClock *ac) {
@@ -532,25 +611,10 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
     }
 
     pa_sample_spec ss = { .format = PA_SAMPLE_FLOAT32LE, .rate = 48000u, .channels = 2 };
-    const uint32_t qframes = 128u;
-    const uint32_t qbytes  = qframes * 2u * (uint32_t)sizeof(float);
-    /* Never set maxlength tight (e.g. 4*qbytes): pipewire-pulse negotiates tlength >= 3*qbytes
-     * at 128-frame quantum, so a 4 KB ceiling leaves only 1 quantum of headroom and triggers
-     * cascading "overrun recover" drops (skipping 4-28 KB of audio per jitter spike).
-     * Using maxlength=(uint32_t)-1 keeps latency governed by tlength while preventing drops. */
-    pa_buffer_attr play_attr;
-    play_attr.maxlength = (uint32_t)-1;
-    play_attr.tlength   = qbytes * 3u; /* ~8.0 ms PipeWire-Pulse target buffer (matches negotiated min) */
-    play_attr.prebuf    = qbytes * 2u; /* ~5.33 ms smooth start cushion */
-    play_attr.minreq    = qbytes;      /* ~2.67 ms (128-frame quantum) */
-    play_attr.fragsize  = (uint32_t)-1;
-
-    pa_buffer_attr rec_attr;
-    rec_attr.maxlength  = (uint32_t)-1;
-    rec_attr.tlength    = (uint32_t)-1;
-    rec_attr.prebuf     = (uint32_t)-1;
-    rec_attr.minreq     = (uint32_t)-1;
-    rec_attr.fragsize   = qbytes * 2u;
+    int ps = detect_power_saver();
+    ac->power_saver = ps;
+    pa_buffer_attr play_attr, rec_attr;
+    const uint32_t qframes = fill_pulse_buf_attr(ps, &play_attr, &rec_attr);
 
     const char *sink_arg = NULL;
     if (ac->target_sink[0] && strcmp(ac->target_sink, "auto") != 0 && strcmp(ac->target_sink, "physical") != 0) {
@@ -562,7 +626,10 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
         }
     }
 
+    int can_cork = (ac->pa.st_cork != NULL && ac->pa.op_unref != NULL);
     int flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_AUTO_TIMING_UPDATE;
+    int play_flags = flags | (can_cork ? PA_STREAM_START_CORKED : 0);
+    int rec_flags  = flags | (can_cork ? PA_STREAM_START_CORKED : 0);
     for (int sl = 0; sl < ac->num_slots; sl++) {
         char sname[64];
         if (sl == 0) snprintf(sname, sizeof(sname), "Windows Audio (nt-hda)");
@@ -575,19 +642,22 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
             if (ac->pa.st_set_underflow_cb) ac->pa.st_set_underflow_cb(ac->pa_play[sl], pa_underflow_cb, ac);
             if (ac->pa.st_set_overflow_cb)  ac->pa.st_set_overflow_cb(ac->pa_play[sl], pa_overflow_cb, ac);
         }
-        if (ac->pa.st_connect_playback(ac->pa_play[sl], sink_arg, &play_attr, flags, NULL, NULL) != 0) {
+        if (ac->pa.st_connect_playback(ac->pa_play[sl], sink_arg, &play_attr, play_flags, NULL, NULL) != 0) {
             goto fail_unlock;
         }
     }
+    ac->play_corked = can_cork ? 1 : 0;
 
-    /* Connect optional mic capture stream */
+    /* Connect optional mic capture stream (starts corked so hardware mic stays suspended until used) */
     ac->pa_rec = ac->pa.st_new(ac->pa_ctx, "Windows Mic (nt-hda)", &ss, NULL);
     if (ac->pa_rec) {
         ac->pa.st_set_state_cb(ac->pa_rec, pa_st_cb, ac);
         ac->pa.st_set_read_cb(ac->pa_rec, pa_rec_cb, ac);
-        if (ac->pa.st_connect_record(ac->pa_rec, NULL, &rec_attr, flags) != 0) {
+        if (ac->pa.st_connect_record(ac->pa_rec, NULL, &rec_attr, rec_flags) != 0) {
             ac->pa.st_unref(ac->pa_rec);
             ac->pa_rec = NULL;
+        } else {
+            ac->mic_corked = can_cork ? 1 : 0;
         }
     }
 
@@ -602,8 +672,8 @@ static int start_pulse_clock(NtHdaAudioClock *ac) {
     ac->quantum_frames = qframes;
     ac->audio_alive    = 1;
     ac->pa.ml_unlock(ac->pa_ml);
-    fprintf(stderr, "nt-hda: PipeWire-Pulse Word Clock locked (rate=48000 Hz, chunk=%u frames, slots=%d, target=%s)\n",
-            (unsigned)qframes, ac->num_slots, ac->resolved_target);
+    fprintf(stderr, "nt-hda: PipeWire-Pulse Word Clock locked (rate=48000 Hz, chunk=%u frames, power_saver=%d, cork=%d, slots=%d, target=%s)\n",
+            (unsigned)qframes, ps, can_cork, ac->num_slots, ac->resolved_target);
     return 0;
 
 fail_unlock:
@@ -692,7 +762,8 @@ static void write_status_json(const NtHdaAudioClock *ac) {
             "\"rt_enabled\":%s,\"rt_prio\":%d,\"slots\":%d,"
             "\"active_out_streams\":%d,\"active_in_streams\":%d,"
             "\"verbs\":%llu,\"irqs\":%llu,\"ticks\":%llu,"
-            "\"underruns\":%llu,\"overruns\":%llu}\n",
+            "\"underruns\":%llu,\"overruns\":%llu,"
+            "\"power_saver\":%s,\"play_corked\":%s,\"mic_corked\":%s}\n",
             (int)getpid(),
             verbs > 0 ? "true" : "false",
             bk,
@@ -710,12 +781,85 @@ static void write_status_json(const NtHdaAudioClock *ac) {
             (unsigned long long)irqs,
             (unsigned long long)ticks,
             (unsigned long long)u_cnt,
-            (unsigned long long)o_cnt);
+            (unsigned long long)o_cnt,
+            ac->power_saver ? "true" : "false",
+            ac->play_corked ? "true" : "false",
+            ac->mic_corked  ? "true" : "false");
     fclose(f);
     rename(tmp, ac->status_file);
 }
 
-/* Fallback 48 kHz / 256-frame (5.333 ms) Word Clock ticker & 1 Hz telemetry writer */
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void on_hda_stream_state(void *opaque, int active_out, int active_in) {
+    NtHdaAudioClock *ac = (NtHdaAudioClock *)opaque;
+    if (!ac) return;
+    __atomic_store_n(&ac->want_out_active, active_out, __ATOMIC_RELEASE);
+    __atomic_store_n(&ac->want_in_active,  active_in,  __ATOMIC_RELEASE);
+    if (ac->pm_efd >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(ac->pm_efd, &one, sizeof(one));
+        (void)r;
+    }
+}
+
+static void apply_pulse_cork(NtHdaAudioClock *ac, int is_output, int cork) {
+    if (!ac->pa_ml || !ac->audio_alive || !ac->pa.st_cork || !ac->pa.op_unref) return;
+    if (is_output) {
+        if (!cork) {
+            /* Arm 3 ms linear fade-in before uncorking to prevent DC-step pops */
+            __atomic_store_n(&ac->fade_in_rem, 144u, __ATOMIC_RELEASE);
+        }
+        ac->pa.ml_lock(ac->pa_ml);
+        for (int sl = 0; sl < ac->num_slots; sl++) {
+            if (!ac->pa_play[sl]) continue;
+            pa_operation *op = ac->pa.st_cork(ac->pa_play[sl], cork, NULL, NULL);
+            if (op) ac->pa.op_unref(op);
+            if (cork && ac->pa.st_flush) {
+                pa_operation *fop = ac->pa.st_flush(ac->pa_play[sl], NULL, NULL);
+                if (fop) ac->pa.op_unref(fop);
+            }
+        }
+        ac->pa.ml_unlock(ac->pa_ml);
+        ac->play_corked = cork ? 1 : 0;
+    } else if (ac->pa_rec) {
+        ac->pa.ml_lock(ac->pa_ml);
+        if (!cork) {
+            ac->mic_r_idx = __atomic_load_n(&ac->mic_w, __ATOMIC_ACQUIRE);
+        }
+        pa_operation *op = ac->pa.st_cork(ac->pa_rec, cork, NULL, NULL);
+        if (op) ac->pa.op_unref(op);
+        ac->pa.ml_unlock(ac->pa_ml);
+        ac->mic_corked = cork ? 1 : 0;
+    }
+}
+
+static void apply_pulse_power_profile(NtHdaAudioClock *ac, int ps) {
+    if (!ac->pa_ml || !ac->audio_alive || !ac->pa.st_set_buffer_attr || !ac->pa.op_unref) return;
+    pa_buffer_attr play_attr, rec_attr;
+    uint32_t qf = fill_pulse_buf_attr(ps, &play_attr, &rec_attr);
+    ac->pa.ml_lock(ac->pa_ml);
+    for (int sl = 0; sl < ac->num_slots; sl++) {
+        if (!ac->pa_play[sl]) continue;
+        pa_operation *op = ac->pa.st_set_buffer_attr(ac->pa_play[sl], &play_attr, NULL, NULL);
+        if (op) ac->pa.op_unref(op);
+    }
+    if (ac->pa_rec) {
+        pa_operation *op = ac->pa.st_set_buffer_attr(ac->pa_rec, &rec_attr, NULL, NULL);
+        if (op) ac->pa.op_unref(op);
+    }
+    ac->pa.ml_unlock(ac->pa_ml);
+    ac->power_saver    = ps;
+    ac->quantum_frames = qf;
+    fprintf(stderr, "nt-hda: switched PipeWire-Pulse profile -> %s (chunk=%u frames)\n",
+            ps ? "power-saver" : "low-latency", (unsigned)qf);
+}
+
+/* Event-driven power/cork manager & 1 Hz telemetry writer (falls back to 5.33 ms Word Clock only if host audio dies) */
 static void *fallback_clock_thread(void *arg) {
     NtHdaAudioClock *ac = (NtHdaAudioClock *)arg;
     const uint32_t quantum = 256u;
@@ -724,21 +868,93 @@ static void *fallback_clock_thread(void *arg) {
     struct timespec next_ts;
     clock_gettime(CLOCK_MONOTONIC, &next_ts);
 
-    int status_div = 0;
+    uint64_t last_status_ms = 0;
+    uint64_t out_idle_since = 0;
+    uint64_t in_idle_since  = 0;
     write_status_json(ac);
+    last_status_ms = monotonic_ms();
+
     while (!g_quit) {
-        next_ts.tv_nsec += (long)period_ns;
-        while (next_ts.tv_nsec >= 1000000000L) {
-            next_ts.tv_sec  += 1;
-            next_ts.tv_nsec -= 1000000000L;
-        }
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
         if (!ac->audio_alive) {
-            nt_hda_core_word_clock_tick(ac->hda, NULL, NULL, 0, NULL, NULL, quantum);
+            /* Monotonic fallback Word Clock when PipeWire/JACK is disconnected */
+            next_ts.tv_nsec += (long)period_ns;
+            while (next_ts.tv_nsec >= 1000000000L) {
+                next_ts.tv_sec  += 1;
+                next_ts.tv_nsec -= 1000000000L;
+            }
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
+            if (!ac->audio_alive) {
+                nt_hda_core_word_clock_tick(ac->hda, NULL, NULL, 0, NULL, NULL, quantum);
+            }
+            uint64_t now = monotonic_ms();
+            if (now - last_status_ms >= 1000ULL) {
+                last_status_ms = now;
+                write_status_json(ac);
+            }
+            continue;
         }
-        if (++status_div >= 180) {
-            status_div = 0;
+
+        /* Healthy audio server: sleep at 1 Hz (or wake instantaneously via pm_efd on HDA RUN change) */
+        int wait_ms = 1000;
+        if (ac->backend_kind == HDA_BK_PULSE) {
+            int want_out = __atomic_load_n(&ac->want_out_active, __ATOMIC_ACQUIRE);
+            int want_in  = __atomic_load_n(&ac->want_in_active,  __ATOMIC_ACQUIRE);
+            uint64_t now = monotonic_ms();
+
+            if (want_out > 0) {
+                out_idle_since = 0;
+                if (ac->play_corked) apply_pulse_cork(ac, 1, 0);
+            } else if (!ac->play_corked) {
+                if (out_idle_since == 0) out_idle_since = now;
+                uint64_t elapsed = now - out_idle_since;
+                if (elapsed >= 3000ULL) {
+                    apply_pulse_cork(ac, 1, 1);
+                    out_idle_since = 0;
+                } else {
+                    int rem = (int)(3000ULL - elapsed);
+                    if (rem < wait_ms) wait_ms = rem;
+                }
+            }
+
+            if (want_in > 0) {
+                in_idle_since = 0;
+                if (ac->mic_corked) apply_pulse_cork(ac, 0, 0);
+            } else if (!ac->mic_corked && ac->pa_rec) {
+                if (in_idle_since == 0) in_idle_since = now;
+                uint64_t elapsed = now - in_idle_since;
+                if (elapsed >= 1000ULL) {
+                    apply_pulse_cork(ac, 0, 1);
+                    in_idle_since = 0;
+                } else {
+                    int rem = (int)(1000ULL - elapsed);
+                    if (rem < wait_ms) wait_ms = rem;
+                }
+            }
+        }
+
+        if (ac->pm_efd >= 0) {
+            struct pollfd pfd = { .fd = ac->pm_efd, .events = POLLIN };
+            if (poll(&pfd, 1, wait_ms) > 0 && (pfd.revents & POLLIN)) {
+                uint64_t v = 0;
+                ssize_t r = read(ac->pm_efd, &v, sizeof(v));
+                (void)r;
+            }
+        } else {
+            struct timespec slp = { .tv_sec = wait_ms / 1000, .tv_nsec = (long)(wait_ms % 1000) * 1000000L };
+            nanosleep(&slp, NULL);
+        }
+
+        uint64_t now = monotonic_ms();
+        if (now - last_status_ms >= 1000ULL) {
+            last_status_ms = now;
+            if (ac->backend_kind == HDA_BK_PULSE && ac->audio_alive) {
+                int ps = detect_power_saver();
+                if (ps != ac->power_saver) {
+                    apply_pulse_power_profile(ac, ps);
+                }
+            }
             write_status_json(ac);
+            clock_gettime(CLOCK_MONOTONIC, &next_ts);
         }
     }
     return NULL;
@@ -848,11 +1064,17 @@ int main(int argc, char **argv) {
     ac.hda          = &hda;
     ac.num_slots    = hda.num_out_slots;
     ac.backend_kind = bk_kind;
+    ac.pm_efd       = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     snprintf(ac.client_name, sizeof(ac.client_name), "%s", cname);
     snprintf(ac.target_sink, sizeof(ac.target_sink), "%s", target);
     if (st_file) {
         snprintf(ac.status_file, sizeof(ac.status_file), "%s", st_file);
     }
+
+    pthread_mutex_lock(&hda.lock);
+    hda.stream_state_cb     = on_hda_stream_state;
+    hda.stream_state_opaque = &ac;
+    pthread_mutex_unlock(&hda.lock);
 
     if (bk_kind == HDA_BK_PULSE) {
         start_pulse_clock(&ac);
@@ -865,6 +1087,14 @@ int main(int argc, char **argv) {
 
     int rc = nt_hda_mpqemu_serve(tr, &g_quit);
     g_quit = 1;
+    if (ac.pm_efd >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(ac.pm_efd, &one, sizeof(one));
+        (void)r;
+    }
+    if (ac.fallback_started) {
+        pthread_join(ac.fallback_thr, NULL);
+    }
 
     if (ac.jc) {
         jack_deactivate(ac.jc);
@@ -872,9 +1102,9 @@ int main(int argc, char **argv) {
         ac.jc = NULL;
     }
     stop_pulse_clock(&ac);
-
-    if (ac.fallback_started) {
-        pthread_join(ac.fallback_thr, NULL);
+    if (ac.pm_efd >= 0) {
+        close(ac.pm_efd);
+        ac.pm_efd = -1;
     }
     if (ac.status_file[0]) {
         unlink(ac.status_file);

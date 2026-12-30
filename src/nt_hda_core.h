@@ -30,6 +30,7 @@ typedef struct {
 } NtHdaGuestMem;
 
 typedef void (*NtHdaIrqCallback)(void *opaque, int asserted);
+typedef void (*NtHdaStreamStateCallback)(void *opaque, int active_out, int active_in);
 
 typedef struct {
     uint32_t ctl;    /* 24-bit SD_CTL */
@@ -58,6 +59,8 @@ typedef struct {
     NtHdaIrqCallback irq_cb;
     void            *irq_opaque;
     int              irq_asserted;
+    NtHdaStreamStateCallback stream_state_cb;
+    void                    *stream_state_opaque;
 
     /* Global controller registers */
     uint32_t gctl;
